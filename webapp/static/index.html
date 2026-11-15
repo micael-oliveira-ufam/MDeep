@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MDeep</title>
+<link rel="icon" type="image/png" href="icone-realista.png">
+<link rel="stylesheet" href="style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<!-- NGL servido localmente (ngl.js): visualizador 3D e trajetoria, o mesmo
+     tipo usado pelo RCSB PDB. Nao vem de CDN para a tela nao ficar vazia
+     quando um dominio externo nao responde. -->
+<script src="ngl.js"></script>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <img class="logo" src="icone-realista.png" alt="" aria-hidden="true" width="48" height="48">
+    <div>
+      <h1 data-i18n="app.title">MDeep</h1>
+      <p class="tagline" data-i18n="app.tagline">Automated molecular dynamics tool with the GROMACS package</p>
+    </div>
+  </div>
+  <div class="lang-switch" role="group" aria-label="Language">
+    <button type="button" data-lang="en" class="lang-btn">EN</button>
+    <button type="button" data-lang="pt" class="lang-btn">PT</button>
+  </div>
+</header>
+
+<main class="layout">
+
+  <section class="card card-form">
+    <div class="card-head">
+      <h2 data-i18n="form.title">New simulation</h2>
+      <span class="pill" data-i18n="form.pill">GROMACS · CUDA</span>
+    </div>
+
+    <form id="form-novo" autocomplete="off">
+      <input type="hidden" name="chains" id="chains_hidden" value="">
+
+      <!-- 1. Estrutura -->
+      <div class="step">
+        <span class="step-num">1</span>
+        <h3 data-i18n="step.structure">Structure</h3>
+      </div>
+      <div class="grid2">
+        <label class="field">
+          <span data-i18n="field.pdbFile">PDB file</span>
+          <input type="file" id="pdb_file" name="pdb_file" accept=".pdb,.ent">
+        </label>
+        <label class="field">
+          <span data-i18n="field.pdbCode">…or PDB code</span>
+          <input type="text" id="pdb_code" name="pdb_code" placeholder="1AKI, 3HTB, 4NTJ">
+        </label>
+      </div>
+      <div class="actions-row">
+        <button type="button" class="btn secondary" id="btn-inspect" data-i18n="btn.inspect">Inspect structure</button>
+        <span class="hint" id="inspect-msg"></span>
+      </div>
+
+      <div id="inspect-result" class="inspect hidden">
+        <div class="inspect-grid">
+          <div>
+            <h4 data-i18n="inspect.chains">Chains found</h4>
+            <div class="chains-table" id="chains-table"></div>
+            <p class="hint" data-i18n="inspect.keepHint">Uncheck a chain to exclude it from the simulation.</p>
+          </div>
+          <div>
+            <h4 data-i18n="inspect.ligands">Non-water HETATM groups</h4>
+            <div id="ligands-list" class="ligands-list"></div>
+          </div>
+        </div>
+        <div class="viewer-wrap">
+          <h4 data-i18n="view.start">Starting structure</h4>
+          <div id="viewer-start" class="viewer"></div>
+          <p class="hint" data-i18n="view.startHint">Ligand shown as ball-and-stick. Rotate with the mouse; scroll to zoom.</p>
+        </div>
+      </div>
+
+      <!-- 2. Interacao -->
+      <div class="step">
+        <span class="step-num">2</span>
+        <h3 data-i18n="step.mode">Interaction to analyse</h3>
+      </div>
+      <div class="segmented" role="radiogroup" id="modo-group">
+        <label><input type="radio" name="mode" value="auto" checked><span data-i18n="mode.auto">Auto-detect</span></label>
+        <label><input type="radio" name="mode" value="ligand"><span data-i18n="mode.ligand">Protein–ligand</span></label>
+        <label><input type="radio" name="mode" value="protein-protein"><span data-i18n="mode.pp">Protein–protein</span></label>
+        <label><input type="radio" name="mode" value="apo"><span data-i18n="mode.apo">Protein only (apo)</span></label>
+      </div>
+      <p class="hint" id="mode-hint"></p>
+      <div class="grid2" id="ligand-fields">
+        <label class="field">
+          <span data-i18n="field.ligand">Ligand code (3 letters)</span>
+          <input type="text" id="ligand" name="ligand" maxlength="3" placeholder="AZJ">
+        </label>
+        <label class="field">
+          <span data-i18n="field.ligandCharge">Ligand net charge</span>
+          <input type="number" name="ligand_charge" value="0" step="1">
+        </label>
+      </div>
+
+      <!-- 3. Preparacao -->
+      <div class="step">
+        <span class="step-num">3</span>
+        <h3 data-i18n="step.prep">Protein preparation</h3>
+      </div>
+      <div class="grid3">
+        <label class="field">
+          <span data-i18n="field.ph">pH for protonation</span>
+          <input type="number" name="ph" value="7.0" step="any" min="0" max="14">
+        </label>
+        <label class="switch">
+          <input type="checkbox" name="add_sidechains" checked>
+          <span class="slider"></span>
+          <span data-i18n="field.sidechains">Complete missing side-chain atoms</span>
+        </label>
+        <label class="switch">
+          <input type="checkbox" name="add_loops">
+          <span class="slider"></span>
+          <span><span data-i18n="field.loops">Model missing loops</span> <em class="tag" data-i18n="tag.experimental">experimental</em></span>
+        </label>
+      </div>
+
+      <!-- 4. Simulacao -->
+      <div class="step">
+        <span class="step-num">4</span>
+        <h3 data-i18n="step.sim">Simulation</h3>
+      </div>
+      <div class="grid3">
+        <label class="field">
+          <span data-i18n="field.ensemble">Production ensemble</span>
+          <select name="ensemble">
+            <option value="npt" data-i18n="ensemble.npt">NPT — constant pressure (recommended)</option>
+            <option value="nvt" data-i18n="ensemble.nvt">NVT — constant volume</option>
+          </select>
+        </label>
+        <div class="field">
+          <span data-i18n="field.replicas">Replicas</span>
+          <div class="segmented compact">
+            <label><input type="radio" name="replicas" value="1" checked><span data-i18n="rep.single">Single</span></label>
+            <label><input type="radio" name="replicas" value="3"><span data-i18n="rep.triple">Triplicate (3×)</span></label>
+          </div>
+        </div>
+        <label class="field">
+          <span data-i18n="field.mdNs">Production (ns)</span>
+          <input type="number" name="md_ns" value="1" step="any" min="0">
+        </label>
+      </div>
+
+      <details class="advanced">
+        <summary data-i18n="adv.title">Advanced parameters</summary>
+        <div class="grid3">
+          <label class="field"><span data-i18n="field.ff">Force field</span><select name="ff" id="ff"></select></label>
+          <label class="field"><span data-i18n="field.water">Water model</span><select name="water" id="water"></select></label>
+          <label class="field">
+            <span data-i18n="field.box">Box shape</span>
+            <select name="box_type">
+              <option value="dodecahedron" selected data-i18n="box.dodeca">Rhombic dodecahedron (recommended)</option>
+              <option value="octahedron" data-i18n="box.octa">Truncated octahedron</option>
+              <option value="cubic" data-i18n="box.cubic">Cubic</option>
+              <option value="triclinic" data-i18n="box.tric">Triclinic (generic)</option>
+            </select>
+          </label>
+          <label class="field"><span data-i18n="field.boxDist">Box margin (nm)</span><input type="number" name="box_dist" value="1.0" step="any" min="0"></label>
+          <label class="field"><span data-i18n="field.salt">NaCl (mol/L)</span><input type="number" name="salt_conc" value="0.15" step="any" min="0"></label>
+          <label class="field"><span data-i18n="field.temp">Temperature (K)</span><input type="number" name="temp" value="300" step="any" min="0"></label>
+          <label class="field"><span data-i18n="field.press">Pressure (bar)</span><input type="number" name="press" value="1.0" step="any" min="0"></label>
+          <label class="field"><span data-i18n="field.nvt">NVT equilibration (ps)</span><input type="number" name="nvt_ps" value="100" step="any" min="0"></label>
+          <label class="field"><span data-i18n="field.npt">NPT equilibration (ps)</span><input type="number" name="npt_ps" value="100" step="any" min="0"></label>
+          <label class="field"><span data-i18n="field.seed">Base seed</span><input type="number" name="seed" value="2026" step="1"></label>
+          <label class="field"><span data-i18n="field.reportLang">Report language</span>
+            <select name="lang" id="report-lang">
+              <option value="en">English</option>
+              <option value="pt">Português</option>
+            </select>
+          </label>
+          <label class="switch">
+            <input type="checkbox" name="gpu" checked>
+            <span class="slider"></span>
+            <span data-i18n="field.gpu">Use GPU</span>
+          </label>
+        </div>
+      </details>
+
+      <div class="submit-row">
+        <button type="submit" class="btn primary" id="btn-iniciar" data-i18n="btn.start">▶ Start simulation</button>
+        <span id="msg-erro" class="erro"></span>
+      </div>
+    </form>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2 data-i18n="list.title">Simulations</h2>
+    </div>
+    <div id="lista-jobs"><p class="vazio" data-i18n="list.empty">No simulations yet.</p></div>
+  </section>
+
+  <section id="resultados-painel" class="card hidden">
+    <div class="card-head">
+      <h2><span data-i18n="results.title">Results</span> — <span id="resultado-titulo"></span></h2>
+      <button type="button" class="btn ghost" id="fechar-resultados" data-i18n="results.close">Close ✕</button>
+    </div>
+    <div id="abas-replicas" class="tabs"></div>
+    <div id="conteudo-replica"></div>
+  </section>
+
+</main>
+
+<footer class="footer">
+  <div><span data-i18n="footer.dev">Developed by Micael Davi Lima de Oliveira</span></div>
+  <div class="hint" id="app-info"></div>
+</footer>
+
+<script src="i18n.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

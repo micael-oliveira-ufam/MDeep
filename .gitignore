@@ -1,0 +1,15 @@
+﻿# Resultados de simulacao e dados locais (nao versionados)
+md_*/
+web_jobs/
+tmp_downloads/
+__pycache__/
+*.pyc
+*.zip
+*.tpr
+*.trr
+*.xtc
+*.cpt
+*.edr
+*.log
+.DS_Store
+Thumbs.db
