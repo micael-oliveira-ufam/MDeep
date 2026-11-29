@@ -18,6 +18,7 @@
 # - MM-PBSA/MM-GBSA: gmx_MMPBSA 1.7.1 (Valdes-Tresanco et al., JCTC 17:6281, 2021);
 #   media e SEM em bloco, a estimativa primaria recomendada pelo proprio programa.
 # =============================================================================
+import json
 import os
 import re
 import sys
@@ -58,6 +59,8 @@ TX = {
  "sec_params": "2. Simulation settings",
  "sec_system": "3. System composition",
  "sec_start": "4. Starting structure",
+ "sec_chem": "4b. Chemical structure of the ligand",
+ "p_chem": "2D depiction of the ligand built from the simulated coordinates, with bond orders inferred from the ligand net charge ({carga}). SMILES: {smiles}. Formula: {formula}. Check that this is the molecule you intended to simulate.",
  "sec_equil": "5. Equilibration (energy, temperature, pressure, density)",
  "sec_rmsd": "6. Backbone RMSD (structural stability)",
  "sec_rmsf": "7. Per-residue fluctuation (RMSF)",
@@ -68,6 +71,10 @@ TX = {
  "sec_contacts": "12. Residues in contact with the ligand",
  "sec_pca": "13. Essential dynamics (PCA) and free-energy landscape",
  "sec_mmpbsa": "14. Binding free energy (MM-PBSA / MM-GBSA)",
+ "sec_mmgbsa": "14. Binding free energy (MM-GBSA)",
+ "summary_mmgbsa": "Binding free energy (MM-GBSA): {gb} kcal/mol (more negative = more favourable).",
+ "extras_note": "More analyses (secondary structure, cross-correlation, clustering, salt bridges, hydration, MM-PBSA, and others) can be requested after the run, from the results panel.",
+ "pca_extra": "Not computed in the automatic report. Request \"Essential dynamics (PCA) and landscape\" in the additional analyses of the results panel.",
  "sec_notes": "15. Limitations and notes",
  "lbl_param": "Parameter", "lbl_value": "Value", "lbl_meaning": "Meaning",
  "lbl_item": "Item", "lbl_count": "Count", "lbl_residue": "Residue",
@@ -145,6 +152,8 @@ TX = {
  "sec_params": "2. Configurações da simulação",
  "sec_system": "3. Composição do sistema",
  "sec_start": "4. Estrutura inicial",
+ "sec_chem": "4b. Estrutura química do ligante",
+ "p_chem": "Desenho 2D do ligante a partir das coordenadas simuladas, com ordens de ligação inferidas pela carga líquida do ligante ({carga}). SMILES: {smiles}. Fórmula: {formula}. Confira se é a molécula que você pretendia simular.",
  "sec_equil": "5. Equilibração (energia, temperatura, pressão, densidade)",
  "sec_rmsd": "6. RMSD do backbone (estabilidade estrutural)",
  "sec_rmsf": "7. Flutuação por resíduo (RMSF)",
@@ -155,6 +164,10 @@ TX = {
  "sec_contacts": "12. Resíduos em contato com o ligante",
  "sec_pca": "13. Dinâmica essencial (PCA) e paisagem de energia livre",
  "sec_mmpbsa": "14. Energia livre de ligação (MM-PBSA / MM-GBSA)",
+ "sec_mmgbsa": "14. Energia livre de ligação (MM-GBSA)",
+ "summary_mmgbsa": "Energia livre de ligação (MM-GBSA): {gb} kcal/mol (mais negativo = mais favorável).",
+ "extras_note": "Mais análises (estrutura secundária, correlação cruzada, agrupamento, pontes salinas, hidratação, MM-PBSA e outras) podem ser pedidas depois da simulação, no painel de resultados.",
+ "pca_extra": "Não calculada no relatório automático. Peça \"Dinâmica essencial (PCA) e paisagem\" nas análises adicionais do painel de resultados.",
  "sec_notes": "15. Limitações e observações",
  "lbl_param": "Parâmetro", "lbl_value": "Valor", "lbl_meaning": "Significado",
  "lbl_item": "Item", "lbl_count": "Contagem", "lbl_residue": "Resíduo",
@@ -887,7 +900,10 @@ def main():
             print(f"AVISO: falha nos contatos com o ligante: {e}", file=sys.stderr)
     png_pca = os.path.join(pasta_analise, "pca.png")
     png_fel = os.path.join(pasta_analise, "paisagem_energia_livre.png")
-    if tem_trajetoria:
+    # PCA/paisagem saem do relatorio automatico: ficam como analise adicional,
+    # pedida depois da simulacao (analises_extra.py). INCLUIR_PCA=1 as traz de volta.
+    pca_no_relatorio = os.environ.get("INCLUIR_PCA", "0") == "1"
+    if tem_trajetoria and pca_no_relatorio:
         try:
             resumo_pca = analisar_pca_fel(os.path.join(raiz, "md.tpr"),
                                           os.path.join(raiz, "md_centralizada.xtc"),
@@ -926,7 +942,9 @@ def main():
         R.p(T("summary_pp"))
     elif ligante_codigo:
         R.p(T("summary_ligand", lig=ligante_codigo))
-    if resumo_mmpbsa:
+    if resumo_mmpbsa and "PB" not in resumo_mmpbsa and "GB" in resumo_mmpbsa:
+        R.p(T("summary_mmgbsa", gb=f"{resumo_mmpbsa['GB']['media']:.1f} ± {fmt_num(resumo_mmpbsa['GB']['sem_bloco'], 1)}"))
+    elif resumo_mmpbsa:
         R.p(T("summary_mmpbsa", gb=f"{resumo_mmpbsa['GB']['media']:.1f} ± {fmt_num(resumo_mmpbsa['GB']['sem_bloco'], 1)}"
               if "GB" in resumo_mmpbsa else "—",
               pb=f"{resumo_mmpbsa['PB']['media']:.1f} ± {fmt_num(resumo_mmpbsa['PB']['sem_bloco'], 1)}"
@@ -1013,6 +1031,21 @@ def main():
     except Exception as e:
         print(f"AVISO: falha ao desenhar a estrutura inicial: {e}", file=sys.stderr)
     R.imagem(estrutura_png, T("sec_start"), None)
+
+    # 4b. Estrutura quimica 2D do ligante (desenhada pelo painel com RDKit)
+    if ligante_codigo:
+        caminho_json = os.path.join(raiz, "ligante_2d.json")
+        caminho_png = os.path.join(raiz, "ligante_2d.png")
+        if os.path.exists(caminho_json) and os.path.exists(caminho_png):
+            try:
+                with open(caminho_json, encoding="utf-8") as f:
+                    info_2d = json.load(f)
+            except (OSError, ValueError):
+                info_2d = {}
+            R.h2(T("sec_chem"))
+            R.p(T("p_chem", smiles=info_2d.get("smiles", "-"), formula=info_2d.get("formula", "-"),
+                  carga=info_2d.get("carga", 0)))
+            R.imagem(caminho_png, T("sec_chem"), None)
 
     # 5. Equilibracao
     R.h2(T("sec_equil"))
@@ -1139,10 +1172,10 @@ def main():
         R.imagem(png_pca, "PCA" if IDIOMA == "en" else "PCA", T("ex_pca"))
         R.imagem(png_fel, "Free-energy-like landscape" if IDIOMA == "en" else "Paisagem de energia livre", T("ex_fel"))
     else:
-        R.p(T("no_data"))
+        R.p(T("no_data") if pca_no_relatorio else T("pca_extra"))
 
     # 14. MM-PBSA
-    R.h2(T("sec_mmpbsa"))
+    R.h2(T("sec_mmpbsa" if (resumo_mmpbsa and "PB" in resumo_mmpbsa) else "sec_mmgbsa"))
     R.p(T("p_mmpbsa"))
     if resumo_mmpbsa:
         nomes = {"GB": "MM-GBSA (Generalized Born)", "PB": "MM-PBSA (Poisson–Boltzmann)"}
@@ -1156,6 +1189,7 @@ def main():
     # 15. Notas
     R.h2(T("sec_notes"))
     R.p(T("p_notes"))
+    R.p(T("extras_note"))
 
     with open(os.path.join(raiz, "relatorio_analise.md"), "w", encoding="utf-8") as f:
         f.write(R.markdown())

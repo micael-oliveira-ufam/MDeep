@@ -5,7 +5,7 @@ Desenvolvido por Micael Davi Lima de Oliveira.
 Ambiente Docker para rodar dinâmica molecular com o GROMACS, acelerado por
 GPU NVIDIA (CUDA), com suporte a ligante (fármaco) via GAFF2/AM1-BCC, escolha
 de campo de força/modelo de água/geometria da caixa, energia de ligação por
-MM-PBSA/MM-GBSA e análise automatizada publicação-pronta: RMSD, RMSF, raio
+MM-GBSA (com MM-PBSA como análise extra) e análise automatizada publicação-pronta: RMSD, RMSF, raio
 de giro, SASA, pontes de hidrogênio, **PCA da dinâmica essencial, paisagem
 de energia livre conformacional, frequência de contato por resíduo com o
 ligante (quais aminoácidos predominam no sítio de ligação e em que % dos
@@ -153,8 +153,8 @@ docker stop gromacs-webapp
 ```
 
 No painel: envie a proteína (arquivo `.pdb` ou código do PDB, ex. `1aki`),
-opcionalmente um ligante (MOL2/SDF/PDB com um `HETATM` co-cristalizado, ou
-pelo código de 3 letras do resíduo), escolha campo de força, modelo de água,
+opcionalmente um ligante (arquivo PDB, PDBQT, MOL2 ou SDF/MOL, ou um `HETATM`
+co-cristalizado, ou pelo código de 3 letras do resíduo), escolha campo de força, modelo de água,
 geometria da caixa, se quer calcular MM-PBSA/MM-GBSA e se quer 1 ou 3
 réplicas (triplicata). O progresso de cada réplica é mostrado em tempo real;
 dá para pausar (grava o checkpoint do GROMACS e some o container) e retomar
@@ -224,6 +224,12 @@ Variáveis aceitas (padrão entre parênteses): `PDB`, `FF` (amber99sb-ildn),
 autodetecção de um HETATM que não seja água/íon/aditivo de cristalização;
 ou o código de 3 letras do resíduo, ex. `LIGAND=JZ4`), `LIGAND_CHARGE` (0 =
 carga líquida formal do ligante), `OUTDIR` (`md_<nome do pdb>`).
+
+Variáveis novas: `ARMAZENAMENTO` (`enxuto`; `completo` mantém `md.xtc` inteiro),
+`INTERVALO_PROGRESSO` (`60`, segundos entre as linhas de progresso), `ANALISE_NP`
+(todos os núcleos; `1` = serial), `MMPBSA` (`1`: o MM-GBSA roda no fluxo principal;
+`0` = pula) e `MMPBSA_PB` (`0`: o MM-PBSA é opcional, como análise extra ou com
+`MMPBSA_PB=1`).
 
 Este script também é executável em WSL; no Windows "puro" (sem WSL/bash),
 use o `executar_dinamica.ps1`/`.bat` da seção anterior.
@@ -299,6 +305,14 @@ Também sai `trajetoria_visual.pdb` — a trajetória de produção reduzida
 (até 80 quadros, sem água, para o arquivo não ficar enorme) usada pelo
 visualizador 3D do painel.
 
+A trajetória segue o modo de armazenamento. No padrão, `enxuto`, o pipeline grava
+`md_proteina.xtc` com `md_proteina_ref.pdb` (proteína e ligante a cada 10 ps) e
+`md_agua_100ps.xtc` (sistema completo a cada 100 ps). No modo `completo`, mantém
+`md.xtc` e `md_centralizada.xtc`, que são de 10 a 30 vezes maiores. No modo `enxuto`,
+`md.xtc` e `md_centralizada.xtc` só são apagados depois que os três arquivos novos
+existem e depois de todas as análises automáticas e do MM-GBSA. As análises extras
+usam a trajetória que estiver disponível.
+
 ## Interface: etapas, idioma e opções
 
 O formulário do painel segue quatro etapas:
@@ -345,8 +359,8 @@ Em cada réplica, o botão **⬇ Baixar todos os resultados (.zip)** compacta a
 pasta inteira da execução: entrada (PDB, parâmetros, estrutura inicial),
 trajetória, gráficos, relatórios (PDF e Markdown), energia de ligação e logs,
 com um `LEIA-ME_README.txt` que traz versão, ano e data da última atualização.
-A versão fica em `webapp/versao.json` (versão 2.0.0, ano 2026, última
-atualização 2026-11-15) e aparece no rodapé, no relatório e no pacote.
+A versão fica em `webapp/versao.json` (versão 2.4.0, ano 2026, última
+atualização 2026-11-27) e aparece no rodapé, no relatório e no pacote.
 
 ## Relatório em PDF
 
@@ -379,6 +393,53 @@ Com trajetória disponível, aparecem dois botões:
   Edge recentes gravam direto; onde não houver suporte, o botão fica
   desabilitado e o `.webm` continua disponível (converta com
   `ffmpeg -i trajetoria.webm trajetoria.mp4`).
+
+## Estrutura química 2D do ligante
+
+O ligante aparece desenhado em 2D, com SMILES e fórmula, na tela de inspeção (e ao trocar o ligante ou a carga), no painel de resultados e no relatório (seção 4b). Serve para conferir se é a molécula que você pretendia simular. As ordens de ligação são inferidas a partir das coordenadas 3D e da carga líquida: confira a carga, porque ela muda o desenho.
+
+## Análises adicionais
+
+Depois que a simulação termina, o painel oferece 20 análises extras. Elas rodam
+sobre a trajetória pronta, uma requisição de cada vez, e entram num relatório
+separado (PDF e Markdown). As análises essenciais e o MM-GBSA já fazem parte da
+execução.
+
+| Análise | Grupo | Custo | Exige |
+|---|---|---|---|
+| Convergência e deriva | dinâmica | rápida | qualquer |
+| Estrutura secundária no tempo (DSSP) | estrutura | média | qualquer |
+| Ramachandran (phi/psi) | estrutura | rápida | qualquer |
+| Forma: asfericidade e anisotropia | estrutura | rápida | qualquer |
+| Contatos nativos (Q) | estrutura | média | qualquer |
+| Flexibilidade como fator B (PDB para colorir em 3D) | dinâmica | rápida | qualquer |
+| Matriz de RMSD 2D | dinâmica | média | qualquer |
+| Agrupamento conformacional | dinâmica | média | qualquer |
+| Dinâmica essencial (PCA) e paisagem | dinâmica | média | qualquer |
+| Correlação cruzada dinâmica (DCCM) | dinâmica | média | qualquer |
+| RMSD por cadeia | dinâmica | rápida | duas ou mais cadeias proteicas |
+| Ocupação das pontes de hidrogênio | interação | lenta | qualquer |
+| Pontes salinas | interação | média | qualquer |
+| Interface entre cadeias | interação | média | duas ou mais cadeias proteicas |
+| Camada de hidratação | solvente | média | qualquer |
+| Distribuição radial da água (g(r)) | solvente | média | qualquer |
+| Mobilidade do ligante | ligante | rápida | ligante |
+| Ligante no bolso | ligante | rápida | ligante |
+| MM-PBSA (Poisson-Boltzmann) | energia | lenta | complexo (grupos de energia) |
+| Decomposição do MM-GBSA por resíduo (experimental) | energia | lenta | complexo (grupos de energia) |
+
+## Origem desta versão
+
+Esta cópia foi tirada da pasta `mdeep/` da GAIA 3.86.0, que guarda o código mais recente
+do MDeep disponível aqui. Em relação à cópia avulsa anterior (última atualização
+2026-11-15), as mudanças são as registradas nas notas de versão da GAIA 3.76.0 a 3.83.0.
+Esses números são da GAIA, não do MDeep. Referências à plataforma GAIA em comentários e
+mensagens de erro foram trocadas por instruções do pacote avulso, e os lançadores e
+exemplos do pacote avulso foram mantidos.
+
+**Atenção:** esta versão não foi executada de ponta a ponta neste pacote. Os testes
+descritos acima valem para a versão anterior. Antes de usar em produção, rode uma
+simulação curta (com e sem ligante) e confira os resultados.
 
 ## Observações
 

@@ -75,6 +75,7 @@
           <h4 data-i18n="view.start">Starting structure</h4>
           <div id="viewer-start" class="viewer"></div>
           <p class="hint" data-i18n="view.startHint">Ligand shown as ball-and-stick. Rotate with the mouse; scroll to zoom.</p>
+        <div id="chem-inspecao" class="chem2d hidden"></div>
         </div>
       </div>
 
@@ -134,6 +135,13 @@
           <select name="ensemble">
             <option value="npt" data-i18n="ensemble.npt">NPT — constant pressure (recommended)</option>
             <option value="nvt" data-i18n="ensemble.nvt">NVT — constant volume</option>
+          </select>
+        </label>
+        <label class="field">
+          <span data-i18n="field.storage">Trajectory storage</span>
+          <select name="storage">
+            <option value="enxuto" data-i18n="storage.enxuto">Lean (protein+ligand every 10 ps, full system every 100 ps)</option>
+            <option value="completo" data-i18n="storage.completo">Complete (full system every 10 ps, ~10 to 30 times larger)</option>
           </select>
         </label>
         <div class="field">
@@ -203,6 +211,7 @@
       <h2><span data-i18n="results.title">Results</span> — <span id="resultado-titulo"></span></h2>
       <button type="button" class="btn ghost" id="fechar-resultados" data-i18n="results.close">Close ✕</button>
     </div>
+    <div id="chem-resultado" class="chem2d hidden"></div>
     <div id="abas-replicas" class="tabs"></div>
     <div id="conteudo-replica"></div>
   </section>

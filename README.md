@@ -6,7 +6,7 @@
 <p align="center"><b>Automated molecular dynamics tool with the GROMACS package</b></p>
 
 <p align="center">
-  Version 2.0.0 · 2026 · last update 2026-11-15<br>
+  Version 2.4.0 · 2026 · last update 2026-11-27<br>
   Developed by Micael Davi Lima de Oliveira<br>
   Faculty of Pharmaceutical Sciences, Federal University of Amazonas (UFAM), Brazil
 </p>
@@ -37,12 +37,22 @@ code works on Windows, Linux, and macOS.
   PDBFixer; missing loops can be modelled as an experimental option.
 - **Ensembles:** NPT (default) or NVT for production.
 - **Replicas:** single runs or automated triplicates, queued on the GPU one at a time.
-- **Binding free energy:** MM-PBSA and MM-GBSA through gmx_MMPBSA, with per-frame
-  convergence and block-averaged standard errors.
+- **Binding free energy:** MM-GBSA in the main pipeline, through gmx_MMPBSA, with per-frame
+  convergence and block-averaged standard errors. MM-PBSA is optional (an additional analysis,
+  or in the pipeline with `MMPBSA_PB=1`).
 - **Analyses:** RMSD, RMSF, radius of gyration, SASA, hydrogen bonds, residue
   contacts with the ligand, PCA (essential dynamics), and a free-energy-like landscape.
 - **Report:** a detailed PDF and Markdown report in English or Portuguese, with
   explanations for every chart and the full simulation settings.
+- **2D chemical structure:** the ligand is drawn in 2D (SMILES and formula too) in the inspection, in the results, and in the report, to confirm it is the molecule you meant to simulate.
+- **Additional analyses:** up to 20 more analyses, chosen after the run and written to a separate
+  report (see [Additional analyses](#additional-analyses)).
+- **Trajectory storage:** the default, *lean*, keeps protein and ligand every 10 ps and the full
+  system every 100 ps, which is roughly 10 to 30 times smaller than the complete trajectory. The
+  *complete* option keeps every frame.
+- **Ligand input:** a ligand file in PDB, PDBQT, MOL2, or SDF/MOL format can be sent with the structure.
+- **Live progress:** the run log prints step, simulated time, percentage, ns/day, and estimated time
+  remaining about once a minute.
 - **Web panel:** progress, a live run log, a 3D viewer (NGL) with trajectory
   playback, a time slider, and WebM/MP4 export.
 - **Pause and resume:** runs checkpoint and can be resumed after an interruption,
@@ -103,7 +113,8 @@ Parameters are environment variables (Linux/macOS) or PowerShell parameters
 
 1. **Structure:** upload a `.pdb` file or type an RCSB code (e.g. `3HTB`), then
    press *Inspect structure*. The chains and non-water HETATM groups are listed,
-   and the starting structure is shown with the ligand in ball-and-stick.
+   and the starting structure is shown with the ligand in ball-and-stick. A ligand
+   file (PDB, PDBQT, MOL2, or SDF/MOL) can be sent together with the structure.
 2. **Interaction:** auto-detect, protein–ligand, protein–protein (requires exactly
    two chains), or protein only. Unchecked chains are left out of the simulation.
 3. **Preparation:** pH for protonation, completion of missing side chains, and
@@ -136,7 +147,12 @@ Each replica has its own folder, `md_<name>/`, containing:
 - `mmpbsa/`: the binding free energy results (when computed).
 - `protonacao_propka.tsv`: pKa values and protonation states.
 - `trajetoria_visual.pdb`: a reduced trajectory for the 3D viewer.
-- The GROMACS files (`md.tpr`, `md.xtc`, `md.edr`, ...) and `pipeline.log`.
+- The GROMACS files (`md.tpr`, `md.edr`, ...) and `pipeline.log`.
+- The trajectory, in the lean mode (default): `md_proteina.xtc` with `md_proteina_ref.pdb`
+  (protein and ligand every 10 ps) and `md_agua_100ps.xtc` (full system every 100 ps). In the
+  complete mode: `md.xtc` and `md_centralizada.xtc`. The lean mode deletes `md.xtc` and
+  `md_centralizada.xtc` only after the three new files exist, and only after all automatic
+  analyses and MM-GBSA have finished.
 
 ## Pipeline configuration
 
@@ -159,6 +175,15 @@ The pipeline (`run_md.sh`) reads these environment variables:
 | `TEMP`, `PRESS`, `SALT_CONC` | `300`, `1.0`, `0.15` | temperature (K), pressure (bar), NaCl (mol/L) |
 | `GPU` | auto-detected | use the GPU (`1`) or CPU (`0`) |
 | `REPORT_LANG` | `en` | report language: `en` or `pt` |
+| `MMPBSA` | `1` | run the MM-GBSA binding energy in the main pipeline (`0` = skip) |
+| `MMPBSA_PB` | `0` | also run MM-PBSA in the main pipeline (slow; also available as an additional analysis) |
+| `MMPBSA_INTERVAL` | `5` | MM-GBSA uses 1 frame out of every N |
+| `MMPBSA_NP` | all CPU cores | MPI processes for gmx_MMPBSA (`1` = serial) |
+| `ARMAZENAMENTO` | `enxuto` | `enxuto` (lean, see [Outputs](#outputs)) or `completo` (keeps every frame) |
+| `ANALISE_NP` | all CPU cores | parallel processes for the automatic analyses (`1` = serial) |
+| `INTERVALO_PROGRESSO` | `60` | seconds between progress lines in the run log |
+| `MDRUN_UPDATE_GPU`, `MDRUN_PMEFFT_GPU`, `MDRUN_CUDA_GRAPH` | `1` | GPU options for `gmx mdrun` (`-update gpu`, `-pmefft gpu`, CUDA graphs); `0` turns each one off |
+| `NSTLIST_GPU`, `GPU_THREADS_MAX` | `100`, `8` | neighbour-list update interval on the GPU, and the thread cap when the GPU does the integration |
 
 ## Repository layout
 
@@ -169,7 +194,11 @@ The pipeline (`run_md.sh`) reads these environment variables:
 | `reparar_pdb.py` | structure repair and pH protonation |
 | `analise_md.py` | charts, Markdown report, and PDF report |
 | `combinar_gro.py` | merges protein and ligand coordinates |
-| `webapp/` | the web panel (Flask server and static interface) |
+| `webapp/` | the web panel: Flask server, ligand reader (`ligante.py`), GRO-to-PDB conversion (`gro.py`), and the static interface |
+| `analises_extra.py` | the 20 additional analyses (MDAnalysis), run on request |
+| `1aki.pdb`, `1ay7.pdb`, `3htb.pdb` | example structures for a first test |
+| `.dockerignore` | keeps the panel folder out of the GROMACS image build |
+| `VERSION`, `CHANGELOG.md` | current version and the version history |
 | `webapp/versao.json` | version, year, and last update |
 | `charmm36-jul2022.ff/` | CHARMM36 force field files |
 | `iniciar_painel.*`, `executar_*` | launchers for each system |
@@ -188,14 +217,58 @@ publish results:
 - **PDBFixer / OpenMM:** Eastman et al., *PLoS Comput Biol* 13:e1005659, 2017.
 - **gmx_MMPBSA:** Valdés-Tresanco et al., *J Chem Theory Comput* 17:6281–6291, 2021.
 - **PCA:** Amadei, Linssen & Berendsen, *Proteins* 17:412–425, 1993.
+- **MDAnalysis** (additional analyses): Michaud-Agrawal et al., *J Comput Chem* 32:2319–2327, 2011.
+- **DSSP** (secondary structure): Kabsch & Sander, *Biopolymers* 22:2577–2637, 1983.
 
 ## Limitations
 
 - Results depend on the force field, the protonation model, and simulation time.
   Short production runs sample mainly local motion.
 - Contact counts and MM-PBSA/MM-GBSA values are estimates, not measurements.
+- The GPU options (`MDRUN_*`, `NSTLIST_GPU`, `GPU_THREADS_MAX`) are on by default. If one fails on your
+  GPU, turn it off with its variable (see the table above).
 - The Linux and macOS workflows are implemented, but the full workflow has been
   validated only on Windows with an NVIDIA GPU.
+
+## Additional analyses
+
+After a run finishes, the panel offers 20 extra analyses. They run on the finished trajectory, one
+request at a time, and go into a separate report (PDF and Markdown). The essential analyses and the
+MM-GBSA are part of the run itself.
+
+| Analysis | Group | Cost | Needs |
+|---|---|---|---|
+| Convergence and drift | dynamics | fast | any |
+| Secondary structure over time (DSSP) | structure | medium | any |
+| Ramachandran (phi/psi) | structure | fast | any |
+| Shape: asphericity and anisotropy | structure | fast | any |
+| Native contacts (Q) | structure | medium | any |
+| Flexibility as B-factor (PDB to colour in 3D) | dynamics | fast | any |
+| 2D RMSD matrix | dynamics | medium | any |
+| Conformational clustering | dynamics | medium | any |
+| Essential dynamics (PCA) and landscape | dynamics | medium | any |
+| Dynamic cross-correlation (DCCM) | dynamics | medium | any |
+| RMSD per chain | dynamics | fast | two or more protein chains |
+| Hydrogen-bond occupancy | interaction | slow | any |
+| Salt bridges | interaction | medium | any |
+| Interface between chains | interaction | medium | two or more protein chains |
+| Hydration shell | solvent | medium | any |
+| Radial distribution of water (g(r)) | solvent | medium | any |
+| Ligand mobility | ligand | fast | a ligand |
+| Ligand in the pocket | ligand | fast | a ligand |
+| MM-PBSA (Poisson-Boltzmann) | energy | slow | a complex (energy groups) |
+| MM-GBSA per-residue decomposition (experimental) | energy | slow | a complex (energy groups) |
+
+## Origin of this version
+
+This copy was taken from the `mdeep/` folder of GAIA 3.86.0, which holds the most recent MDeep code
+available here. Relative to the earlier standalone copy (last update 2026-11-15), the changes are the
+ones recorded in the GAIA release notes for releases 3.76.0 to 3.83.0. Those numbers belong to GAIA,
+not to MDeep. References to the GAIA platform in code comments and messages were replaced by
+standalone instructions, and the launchers and examples of the standalone package were kept.
+**Note:** this version was not run end to end in this package. The tests described
+in the previous README belong to the earlier version. Before using it for production, run a short
+simulation (with and without a ligand) and check the results.
 
 ## Author and license
 

@@ -1,0 +1,6 @@
+# Contexto de construção da imagem do GROMACS (mdeep-motor). O painel
+# (webapp/) tem a própria imagem e o próprio contexto: não entra aqui.
+webapp/
+__pycache__/
+*.pyc
+*.log

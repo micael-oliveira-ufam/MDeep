@@ -313,3 +313,55 @@ canvas.chart-metric {
   border-top: 1px solid var(--border); margin-top: 10px;
 }
 .footer span { color: var(--text); font-weight: 600; }
+
+/* Análises adicionais (as caixas de marcar usam o estilo unificado global) */
+.extras-barra { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+.extras-grupo { border: 1px solid var(--border); border-radius: 8px; margin: 10px 0; padding: 6px 12px 10px; }
+.extras-grupo legend { font-weight: 650; font-size: .88rem; padding: 0 6px; }
+.extras-item { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0; cursor: pointer; }
+.extras-item input[type="checkbox"] { flex: 0 0 auto; margin-top: 3px; }
+.extras-item.extras-off { opacity: .55; cursor: not-allowed; }
+.extras-linha { display: block; }
+.extras-quadros { color: inherit; }
+.extras-txt { display: flex; flex-direction: column; gap: 2px; font-size: .9rem; }
+.extras-txt small { color: var(--muted); font-size: .8rem; line-height: 1.35; }
+.extras-txt small.extras-motivo { font-style: italic; }
+.extras-custo, .extras-exp, .extras-selo { display: inline-block; font-size: .7rem; padding: 1px 7px; border-radius: 10px; border: 1px solid currentColor; margin-left: 4px; vertical-align: middle; }
+.extras-c-rapida { color: #2e8b57; } .extras-c-media { color: #b8860b; } .extras-c-lenta { color: #c0504d; }
+.extras-exp { color: #8a5cc2; }
+.extras-s-ok { color: #2e8b57; } .extras-s-erro { color: #c0504d; } .extras-s-pulada { color: #b8860b; }
+.extras-s-executando, .extras-s-pendente { color: #3b7dd8; }
+.extras-acoes { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 12px 0; }
+.extras-quadros { display: inline-flex; gap: 6px; align-items: center; font-size: .85rem; }
+.extras-quadros input { width: 84px; }
+.extras-erro { color: #c0504d; font-size: .88rem; }
+.extras-res { margin: 8px 0; border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px; }
+.extras-res > summary { cursor: pointer; padding: 4px 0; }
+.extras-tab { border-collapse: collapse; font-size: .84rem; margin: 6px 0; }
+.extras-tab th { text-align: left; font-weight: 500; padding: 2px 14px 2px 0; color: var(--muted); }
+.extras-tab td { padding: 2px 0; font-variant-numeric: tabular-nums; }
+.extras-arqs { font-size: .82rem; }
+
+input[type="checkbox"] {
+  -webkit-appearance: none; appearance: none; width: 20px; height: 20px; min-width: 20px; padding: 0; margin: 0;
+  flex: none; display: inline-grid; place-content: center; cursor: pointer;
+  background: transparent; border: 1.5px solid var(--border-strong); border-radius: 6px;
+  transition: background .15s, border-color .15s, box-shadow .15s;
+}
+input[type="checkbox"]::after {
+  content: ""; width: 10px; height: 6px; margin-top: -2px;
+  border-left: 2.2px solid #fff; border-bottom: 2.2px solid #fff;
+  transform: rotate(-45deg) scale(0); transition: transform .14s ease;
+}
+input[type="checkbox"]:hover:not(:disabled) { border-color: var(--accent); }
+input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+input[type="checkbox"]:checked::after { transform: rotate(-45deg) scale(1); }
+input[type="checkbox"]:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(96,165,250,.25); }
+input[type="checkbox"]:disabled { opacity: .5; cursor: not-allowed; }
+
+/* Estrutura química 2D do ligante */
+.chem2d { margin-top: 12px; }
+.chem2d h4 { margin: 0 0 6px; }
+.chem2d-svg { background: #fff; border-radius: 8px; padding: 8px; max-width: 480px; }
+.chem2d-svg svg { width: 100%; height: auto; display: block; }
+.chem2d-info { margin: 8px 0 4px; word-break: break-all; }

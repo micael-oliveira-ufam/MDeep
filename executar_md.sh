@@ -22,7 +22,11 @@
 #   LIGAND (vazio = autodeteccao de um HETATM que nao seja agua/ion/aditivo;
 #           defina o codigo de 3 letras do ligante, ex. LIGAND=JZ4, para
 #           escolher manualmente ou desambiguar), LIGAND_CHARGE (0 = carga
-#           liquida formal do ligante), OUTDIR (md_<nome do pdb>)
+#           liquida formal do ligante), OUTDIR (md_<nome do pdb>),
+#   ARMAZENAMENTO (enxuto = guarda proteina+ligante a cada 10 ps e sistema
+#           completo a cada 100 ps; completo = mantem md.xtc inteiro),
+#   INTERVALO_PROGRESSO (60 s, frequencia do progresso no console),
+#   ANALISE_NP (numero de processos das analises automaticas; padrao: todos)
 #
 # Requer GPU NVIDIA + driver + NVIDIA Container Toolkit no host para GPU=1.
 # =============================================================================
@@ -47,7 +51,7 @@ fi
 
 # Repassa ao container apenas as variaveis que estiverem definidas no host
 ENV_ARGS=(-e "GPU=$GPU")
-for v in PDB FF WATER BOX_TYPE BOX_DIST SALT_CONC TEMP PRESS NVT_PS NPT_PS MD_NS SEED NT KEEP_HETATM LIGAND LIGAND_CHARGE OUTDIR; do
+for v in PDB FF WATER BOX_TYPE BOX_DIST SALT_CONC TEMP PRESS NVT_PS NPT_PS MD_NS SEED NT KEEP_HETATM LIGAND LIGAND_CHARGE OUTDIR ARMAZENAMENTO INTERVALO_PROGRESSO ANALISE_NP; do
     if [ -n "${!v:-}" ]; then ENV_ARGS+=(-e "$v=${!v}"); fi
 done
 

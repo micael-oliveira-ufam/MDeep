@@ -14,7 +14,10 @@ Uso: reparar_pdb.py entrada.pdb saida.pdb [--ph 7.0] [--sidechains 1] [--loops 0
   J Chem Theory Comput 7:525-537, 2011; Søndergaard et al., J Chem Theory
   Comput 7:2284-2295, 2011), a ferramenta usada pelo PDB2PQR. Um residuo e
   protonado quando pH < pKa para acidos e bases, e neutro quando pH > pKa
-  para bases e tiois. Variantes de nome do pdb2gmx: ASH, GLH, HIP, CYM, LYN, ARN.
+  para bases e tiois. Variantes de nome do pdb2gmx: ASH, GLH, HIP, CYM, LYN.
+  A arginina NAO entra aqui: o pKa dela e ~12, entao nao muda de estado em pH
+  fisiologico. Renomear para ARN (AMBER) ou ARGN (CHARMM) abortava ou neutralizava
+  a arginina sem motivo; o AMBER99SB-ILDN nao tem arginina neutra (so ARG).
   Se o PROPKA falhar, o reparo falha: nao ha fallback para valores tabelados.
 
 Hidrogenios sao adicionados (OpenMM) so para o PROPKA, que os usa; os
@@ -39,7 +42,6 @@ REGRAS_AMBER = {
     "HIS": ("HIP", "abaixo"),
     "CYS": ("CYM", "acima"),
     "LYS": ("LYN", "acima"),
-    "ARG": ("ARN", "acima"),
 }
 # CHARMM36: nomes das variantes no aminoacids.rtp do campo de forca (verificados
 # no arquivo charmm36-jul2022.ff). HIS neutra fica como HIS: o pdb2gmx escolhe
@@ -50,7 +52,6 @@ REGRAS_CHARMM = {
     "HIS": ("HSP", "abaixo"),
     "CYS": ("CYM", "acima"),
     "LYS": ("LSN", "acima"),
-    "ARG": ("ARGN", "acima"),
 }
 
 

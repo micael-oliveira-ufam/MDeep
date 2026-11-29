@@ -2,3 +2,5 @@ flask==3.0.3
 waitress==3.0.0
 requests==2.32.3
 markdown==3.7
+rdkit==2024.9.6
+pillow==10.4.0

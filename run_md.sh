@@ -68,12 +68,103 @@ ACPYPE=/opt/conda/bin/acpype          # AmberTools/acpype (parametrizacao do lig
 
 # ----------------------------- Utilitarios -----------------------------------
 msg()  { printf '\n[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+
+# Progresso no console (3.80.2). Sem terminal, o mdrun so imprime o desempenho no fim da etapa; este
+# monitor le o md.log (um registro a cada nstlog passos) e escreve uma linha por minuto:
+# passo, tempo simulado, percentual, ns/dia e tempo restante. INTERVALO_PROGRESSO muda a frequencia.
+monitorar_dinamica() {   # $1 nome (nvt|npt|md)   $2 passos totais
+    local nome="$1" passos="$2" intervalo="${INTERVALO_PROGRESSO:-60}"
+    local total_ns ultimo_passo="" ultimo_ns="" ultimo_seg="" ritmo="calculando" eta="--" aviso=0
+    local linha passo tps agora ns pct
+    set +e   # o monitor nao pode morrer por um registro ainda ausente: a etapa e o mdrun, nao ele
+    total_ns=$(awk -v n="$passos" -v dt="$DT" 'BEGIN { printf "%.3f", n * dt / 1000 }')
+    while true; do
+        sleep "$intervalo"
+        linha=$(tail -n 4000 "$nome.log" 2>/dev/null \
+                | awk '/^ *Step +Time *$/ { getline; s = $1; t = $2 } END { if (s != "") print s, t }')
+        if [ -z "$linha" ]; then
+            if [ "$aviso" = 0 ]; then msg "[$nome] aguardando o primeiro registro de energia (md.log)"; aviso=1; fi
+            continue
+        fi
+        passo=$(echo "$linha" | awk '{print $1}')
+        tps=$(echo "$linha" | awk '{print $2}')
+        agora=$(date +%s)
+        ns=$(awk -v t="$tps" 'BEGIN { printf "%.3f", t / 1000 }')
+        pct=$(awk -v s="$passo" -v n="$passos" 'BEGIN { printf "%.1f", (n > 0 ? 100 * s / n : 0) }')
+        if [ "$passo" != "$ultimo_passo" ]; then
+            # ritmo medido entre dois registros distintos (o md.log so tem um a cada nstlog passos)
+            if [ -n "$ultimo_seg" ] && [ "$agora" -gt "$ultimo_seg" ]; then
+                ritmo=$(awk -v a="$ns" -v b="$ultimo_ns" -v w="$((agora - ultimo_seg))" \
+                            'BEGIN { if (a > b) printf "%.2f", (a - b) * 86400 / w; else printf "0.00" }')
+                eta=$(awk -v r="$ritmo" -v a="$ns" -v T="$total_ns" \
+                          'BEGIN { if (r > 0) printf "%.1f h", (T - a) * 24 / r; else printf "--" }')
+            fi
+            ultimo_passo="$passo"; ultimo_ns="$ns"; ultimo_seg="$agora"
+            msg "[$nome] passo $passo | $ns / $total_ns ns ($pct %) | $ritmo ns/dia | restam ~ $eta"
+        else
+            msg "[$nome] passo $passo | $ns / $total_ns ns ($pct %) | $ritmo ns/dia (sem registro novo) | restam ~ $eta"
+        fi
+    done
+}
+
+# Roda uma etapa de dinamica com o monitor de progresso ao lado. Mantem o codigo de saida do mdrun.
+rodar_dinamica() {   # $1 nome   $2 passos totais   resto: argumentos do gmx mdrun
+    local nome="$1" passos="$2" rc=0 mon
+    shift 2
+    monitorar_dinamica "$nome" "$passos" &
+    mon=$!
+    gmx mdrun "$@" || rc=$?
+    kill "$mon" 2>/dev/null || true
+    wait "$mon" 2>/dev/null || true
+    return "$rc"
+}
+
+# Armazenamento da trajetoria (3.80.0):
+#   enxuto    (padrao): ao final, guarda md_proteina.xtc (proteina + ligante, 10 ps, para as
+#                       analises finas) e md_agua_100ps.xtc (sistema completo, 1 quadro a cada
+#                       100 ps, para analises de agua e energia). Remove md.xtc e md_centralizada.xtc.
+#   completo: mantem md.xtc e md_centralizada.xtc como antes (volume ~10 a 30 vezes maior).
+ARMAZENAMENTO="${ARMAZENAMENTO:-enxuto}"
 erro() { printf '\nERRO: %s\n' "$*" >&2; exit 1; }
 gmx()  { command gmx -quiet -nobackup "$@"; }
 
 MDRUN_OPTS=(-cpt 5)                   # checkpoint a cada 5 min (limita perda em queda de energia)
 if [ "$NT" -gt 0 ] 2>/dev/null; then MDRUN_OPTS+=(-nt "$NT"); fi
 if [ "$GPU" = "1" ]; then MDRUN_OPTS+=(-nb gpu -pme gpu -bonded gpu -pin on); fi
+# -update gpu (3.80.1): integracao e restricoes (LINCS, ligacoes H) tambem na GPU. Sem isso a GPU
+# espera a CPU a cada passo e fica com uso baixo (~70%). Muda o resultado numerico um pouco
+# (ordem das somas em ponto flutuante), por isso fica registrado em parametros_execucao.txt.
+# MDRUN_UPDATE_GPU=0 volta ao comportamento anterior.
+MDRUN_UPDATE_GPU="${MDRUN_UPDATE_GPU:-1}"
+UPD_EFETIVO=0
+if [ "$GPU" = "1" ] && [ "$MDRUN_UPDATE_GPU" = "1" ]; then MDRUN_OPTS+=(-update gpu); UPD_EFETIVO=1; fi
+
+# Mais trabalho na GPU (3.82.0). Cada item tem chave propria para desligar se algo falhar na sua placa.
+#  - FFT do PME na GPU (-pmefft gpu): sem isso a FFT do PME continua na CPU, mesmo com -pme gpu.
+#  - CUDA Graphs (GMX_CUDA_GRAPH=1): a GPU recebe o passo inteiro como um grafo e a CPU deixa de
+#    lancar dezenas de kernels por passo. Exige -update gpu e uma GPU so; se as condicoes nao forem
+#    atendidas o proprio mdrun desliga e avisa no md.log.
+#  - nstlist=100 na dinamica (lista de vizinhos refeita a cada 100 passos em vez de 10): a lista e
+#    refeita na CPU; o buffer de Verlet e dimensionado pelo mdrun, entao a fisica nao muda.
+#  - Threads: com integracao na GPU, threads extras so ficam girando. Limita a GPU_THREADS_MAX (8)
+#    quando NT nao foi escolhido. Mexer so se o seu teste mostrar que mais threads ajudam.
+MDRUN_PMEFFT_GPU="${MDRUN_PMEFFT_GPU:-1}"
+MDRUN_CUDA_GRAPH="${MDRUN_CUDA_GRAPH:-1}"
+NSTLIST_GPU="${NSTLIST_GPU:-100}"
+GPU_THREADS_MAX="${GPU_THREADS_MAX:-8}"
+PMEFFT_EFETIVO=0; GRAPH_EFETIVO=0; NSTLIST_EFETIVO=10; NTOMP_EFETIVO=0
+if [ "$GPU" = "1" ]; then
+    if [ "$MDRUN_PMEFFT_GPU" = "1" ]; then MDRUN_OPTS+=(-pmefft gpu); PMEFFT_EFETIVO=1; fi
+    if [ "$UPD_EFETIVO" = "1" ] && [ "$MDRUN_CUDA_GRAPH" = "1" ]; then
+        export GMX_CUDA_GRAPH=1; GRAPH_EFETIVO=1
+    fi
+    NSTLIST_EFETIVO="$NSTLIST_GPU"
+    if ! [ "$NT" -gt 0 ] 2>/dev/null; then
+        NTOMP_EFETIVO=$(nproc 2>/dev/null || echo 1)
+        [ "$NTOMP_EFETIVO" -gt "$GPU_THREADS_MAX" ] && NTOMP_EFETIVO="$GPU_THREADS_MAX"
+        MDRUN_OPTS+=(-ntomp "$NTOMP_EFETIVO")
+    fi
+fi
 
 # A minimizacao de energia (integrator=steep) nao e "dinamica": o mdrun do
 # GROMACS nao aceita PME na GPU (nem bonded) fora de integradores md/sd/etc.
@@ -171,6 +262,11 @@ MD_STEPS=$(awk -v ns="$MD_NS" 'BEGIN { printf "%d", ns * 500000 + 0.5 }')
     echo "SEED             = $SEED"
     echo "NT               = $NT"
     echo "GPU              = $GPU"
+    echo "UPDATE_GPU       = $UPD_EFETIVO"
+    echo "PMEFFT_GPU       = $PMEFFT_EFETIVO"
+    echo "CUDA_GRAPH       = $GRAPH_EFETIVO"
+    echo "NSTLIST          = $NSTLIST_EFETIVO"
+    echo "NTOMP_GPU        = $NTOMP_EFETIVO"
     echo "gpu_info         = $(nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv,noheader 2>/dev/null || echo 'nvidia-smi indisponivel')"
     echo "KEEP_HETATM      = $KEEP_HETATM"
     echo "LIGAND           = ${LIGAND:-nenhum}"
@@ -227,7 +323,7 @@ constraints             = h-bonds
 lincs_iter              = 1
 lincs_order             = 4
 cutoff-scheme           = Verlet
-nstlist                 = 10
+nstlist                 = $NSTLIST_EFETIVO
 rcoulomb                = 1.0
 vdwtype                 = cutoff
 rvdw                    = 1.0
@@ -503,11 +599,11 @@ if [ ! -f nvt.gro ]; then
     msg "Etapa 5/8 - Equilibracao NVT ($NVT_PS ps, $TEMP K)"
     if [ -f nvt.tpr ] && [ -f nvt.cpt ]; then
         echo "Checkpoint encontrado (nvt.cpt): retomando o NVT interrompido."
-        gmx mdrun -deffnm nvt -cpi nvt.cpt "${MDRUN_OPTS[@]}"
+        rodar_dinamica nvt "$NVT_STEPS" -deffnm nvt -cpi nvt.cpt "${MDRUN_OPTS[@]}"
     else
         gmx grompp -f mdp/nvt.mdp -c em.gro -r em.gro -p topol.top -o nvt.tpr -po mdp/nvt_out.mdp \
                    "${NDX_ARGS[@]+"${NDX_ARGS[@]}"}"
-        gmx mdrun -deffnm nvt "${MDRUN_OPTS[@]}"
+        rodar_dinamica nvt "$NVT_STEPS" -deffnm nvt "${MDRUN_OPTS[@]}"
     fi
     # mdrun pode ter sido interrompido de proposito (pausa) e sair com codigo 0
     # mesmo sem terminar; para nao seguir para a proxima etapa com dados
@@ -520,11 +616,11 @@ if [ ! -f npt.gro ]; then
     msg "Etapa 6/8 - Equilibracao NPT ($NPT_PS ps, $PRESS bar)"
     if [ -f npt.tpr ] && [ -f npt.cpt ]; then
         echo "Checkpoint encontrado (npt.cpt): retomando o NPT interrompido."
-        gmx mdrun -deffnm npt -cpi npt.cpt "${MDRUN_OPTS[@]}"
+        rodar_dinamica npt "$NPT_STEPS" -deffnm npt -cpi npt.cpt "${MDRUN_OPTS[@]}"
     else
         gmx grompp -f mdp/npt.mdp -c nvt.gro -r nvt.gro -t nvt.cpt -p topol.top -o npt.tpr -po mdp/npt_out.mdp \
                    "${NDX_ARGS[@]+"${NDX_ARGS[@]}"}"
-        gmx mdrun -deffnm npt "${MDRUN_OPTS[@]}"
+        rodar_dinamica npt "$NPT_STEPS" -deffnm npt "${MDRUN_OPTS[@]}"
     fi
     [ -f npt.gro ] || erro "NPT nao foi concluido (pausado ou interrompido). Execute novamente para retomar do checkpoint."
 fi
@@ -534,11 +630,11 @@ if [ ! -f md.gro ]; then
     msg "Etapa 7/8 - Producao ($MD_NS ns)"
     if [ -f md.tpr ] && [ -f md.cpt ]; then
         echo "Checkpoint encontrado (md.cpt): retomando a producao interrompida."
-        gmx mdrun -deffnm md -cpi md.cpt "${MDRUN_OPTS[@]}"
+        rodar_dinamica md "$MD_STEPS" -deffnm md -cpi md.cpt "${MDRUN_OPTS[@]}"
     else
         gmx grompp -f mdp/md.mdp -c npt.gro -t npt.cpt -p topol.top -o md.tpr -po mdp/md_out.mdp \
                    "${NDX_ARGS[@]+"${NDX_ARGS[@]}"}"
-        gmx mdrun -deffnm md "${MDRUN_OPTS[@]}"
+        rodar_dinamica md "$MD_STEPS" -deffnm md "${MDRUN_OPTS[@]}"
     fi
     [ -f md.gro ] || erro "Producao nao foi concluida (pausada ou interrompida). Execute novamente para retomar do checkpoint."
 fi
@@ -552,58 +648,103 @@ echo "Potential"            | gmx energy -f em.edr  -o analise/em_potencial.xvg
 echo "Temperature"          | gmx energy -f nvt.edr -o analise/nvt_temperatura.xvg
 printf 'Pressure\nDensity\n' | gmx energy -f npt.edr -o analise/npt_pressao_densidade.xvg
 
-# Trajetoria com moleculas inteiras, proteina centralizada
-printf 'Protein\nSystem\n' | gmx trjconv -s md.tpr -f md.xtc -o md_centralizada.xtc \
-                                         -pbc mol -center -ur compact
+# Complexo inteiro e agrupado, centralizado.
+#
+# O que estava errado: aqui se usava `trjconv -pbc mol -center -ur compact`. O
+# `-pbc mol` recoloca o centro de massa de CADA MOLECULA da topologia dentro da
+# caixa, uma por uma. O pdb2gmx (sem -merge) faz de cada cadeia uma molecula
+# propria (Protein_chain_A, Protein_chain_B), entao num complexo proteina-
+# proteina a cadeia menor, cujo centro de massa fica longe do centro do
+# complexo, pode cair fora da celula e ser deslocada para OUTRA imagem
+# periodica: as cadeias saem inteiras, mas separadas, e o video as mostra se
+# afastando sem que a fisica tenha mudado. Medido com o 5USF (cadeias B e D,
+# caixa dodecaedrica a 1,0 nm): o contato real entre as cadeias e 2,79 A e,
+# depois do `-pbc mol`, as cadeias apareciam a 36 A uma da outra.
+#
+# O que se faz agora (fluxo recomendado para complexos de varias moleculas na
+# documentacao do GROMACS, gmx trjconv -pbc cluster): 1) `-pbc whole` deixa
+# cada molecula inteira; 2) `-pbc cluster -center` reune as moleculas do grupo
+# (proteina, ou proteina + ligante) em torno do centro de massa do complexo.
+# Medido nos mesmos dados: contato visual = contato real = 2,79 A, cadeias
+# inteiras. NAO se acrescenta `-pbc nojump`: ele toma como referencia a
+# estrutura do .tpr e devolve a separacao.
+if [ "$COM_LIGANTE" = "1" ]; then GRUPO_COMPLEXO="Protein_LIG"; else GRUPO_COMPLEXO="Protein"; fi
 
-# RMSD do backbone (ajuste no backbone; referencia = estrutura inicial da producao)
-printf 'Backbone\nBackbone\n' | gmx rms -s md.tpr -f md_centralizada.xtc \
-                                        -o analise/rmsd_backbone.xvg -tu ns
+agrupar_complexo() {   # $1 entrada (.xtc/.gro)  $2 saida  $3 grupo gravado
+    local entrada="$1" saida="$2" grupo_saida="$3" tmp="_inteira.${1##*.}" rc
+    printf 'System\n' | gmx trjconv -s md.tpr -f "$entrada" "${NDX_ARGS[@]+"${NDX_ARGS[@]}"}" \
+                                    -o "$tmp" -pbc whole \
+        && printf '%s\n%s\n%s\n' "$GRUPO_COMPLEXO" "$GRUPO_COMPLEXO" "$grupo_saida" \
+            | gmx trjconv -s md.tpr -f "$tmp" "${NDX_ARGS[@]+"${NDX_ARGS[@]}"}" \
+                          -o "$saida" -pbc cluster -center -ur compact
+    rc=$?
+    rm -f "$tmp"
+    return $rc
+}
 
-# RMSF por residuo (C-alfa)
-echo "C-alpha" | gmx rmsf -s md.tpr -f md_centralizada.xtc -o analise/rmsf_calpha.xvg -res
+# Trajetoria com moleculas inteiras e o complexo agrupado e centralizado
+agrupar_complexo md.xtc md_centralizada.xtc System
 
-# Raio de giro da proteina
-echo "Protein" | gmx gyrate -s md.tpr -f md_centralizada.xtc -o analise/raio_de_giro.xvg
+# As ferramentas gmx de analise sao de um nucleo so e independentes entre si (leem a mesma
+# trajetoria, cada uma grava os seus arquivos). Rodam em paralelo, ate ANALISE_NP ao mesmo
+# tempo (padrao: todos os nucleos). ANALISE_NP=1 volta ao modo serial. (3.83.0)
+ANALISE_NP="${ANALISE_NP:-$(nproc 2>/dev/null || echo 1)}"
+[ "$ANALISE_NP" -ge 1 ] 2>/dev/null || ANALISE_NP=1
+OBRIGATORIAS=(); OPCIONAIS=()
+lancar() {   # $1 = obr|opc   $2 = rotulo   resto: funcao (roda em segundo plano, 1 thread)
+    local tipo="$1" rot="$2"; shift 2
+    while [ "$(jobs -rp | wc -l)" -ge "$ANALISE_NP" ]; do wait -n 2>/dev/null || true; done
+    ( export OMP_NUM_THREADS=1; "$@" ) &
+    if [ "$tipo" = "obr" ]; then OBRIGATORIAS+=("$!:$rot"); else OPCIONAIS+=("$!:$rot"); fi
+}
+esperar_analises() {
+    local item pid
+    for item in "${OPCIONAIS[@]+"${OPCIONAIS[@]}"}"; do
+        pid=${item%%:*}; wait "$pid" || echo "AVISO: ${item#*:} falhou; veja pipeline.log." >&2
+    done
+    local falhou=0
+    for item in "${OBRIGATORIAS[@]+"${OBRIGATORIAS[@]}"}"; do
+        pid=${item%%:*}; wait "$pid" || { echo "ERRO: ${item#*:} falhou." >&2; falhou=1; }
+    done
+    [ "$falhou" = 0 ] || exit 1
+}
+an_rmsd()    { printf 'Backbone\nBackbone\n' | gmx rms -s md.tpr -f md_centralizada.xtc -o analise/rmsd_backbone.xvg -tu ns; }
+an_rmsf()    { echo "C-alpha" | gmx rmsf -s md.tpr -f md_centralizada.xtc -o analise/rmsf_calpha.xvg -res; }
+an_giro()    { echo "Protein" | gmx gyrate -s md.tpr -f md_centralizada.xtc -o analise/raio_de_giro.xvg; }
+an_sasa()    { gmx sasa -s md.tpr -f md_centralizada.xtc -surface 'group "Protein"' \
+                        -o analise/sasa_total.xvg -or analise/sasa_residuo.xvg; }
+an_hb_intra(){ gmx hbond -s md.tpr -f md_centralizada.xtc -r 'group "Protein"' -t 'group "Protein"' \
+                         -num analise/hbonds_intra.xvg -o analise/hbonds_intra.ndx; }
+an_hb_agua() { gmx hbond -s md.tpr -f md_centralizada.xtc -r 'group "Protein"' -t 'group "Water"' \
+                         -num analise/hbonds_prot_agua.xvg -o analise/hbonds_prot_agua.ndx; }
+an_rmsd_lig(){ printf 'Backbone\n%s\n' "$LIGAND" | gmx rms -s md.tpr -f md_centralizada.xtc \
+                                                  -o analise/rmsd_ligante.xvg -tu ns; }
+an_sasa_lig(){ gmx sasa -s md.tpr -f md_centralizada.xtc -surface "group \"$LIGAND\"" -o analise/sasa_ligante.xvg; }
+an_hb_lig()  { gmx hbond -s md.tpr -f md_centralizada.xtc -r 'group "Protein"' -t "group \"$LIGAND\"" \
+                         -num analise/hbonds_prot_ligante.xvg -o analise/hbonds_prot_ligante.ndx; }
+
+lancar obr "RMSD do backbone" an_rmsd
+lancar obr "RMSF por residuo" an_rmsf
+lancar obr "raio de giro" an_giro
+lancar obr "SASA" an_sasa
+lancar obr "pontes de H intramoleculares" an_hb_intra
+lancar obr "pontes de H proteina-agua" an_hb_agua
+if [ "$COM_LIGANTE" = "1" ]; then
+    # Best effort: uma falha pontual (ex. gmx hbond nao reconhecer doadores/aceptores num
+    # ligante GAFF) nao derruba um pipeline que ja produziu a trajetoria com sucesso.
+    lancar opc "RMSD do ligante" an_rmsd_lig
+    lancar opc "SASA do ligante" an_sasa_lig
+    lancar opc "pontes de H proteina-ligante (gmx hbond nao achou doador/aceptor no ligante)" an_hb_lig
+fi
 
 # Estrutura final (somente proteina) em PDB, para visualizacao
-printf 'Protein\nProtein\n' | gmx trjconv -s md.tpr -f md.gro -o proteina_final.pdb -pbc mol -center
+agrupar_complexo md.gro proteina_final.pdb Protein
 
-# SASA - area de superficie acessivel ao solvente (total e por residuo)
-gmx sasa -s md.tpr -f md_centralizada.xtc -surface 'group "Protein"' \
-         -o analise/sasa_total.xvg -or analise/sasa_residuo.xvg
-
-# Pontes de hidrogenio - principal interacao molecular estabilizante
-gmx hbond -s md.tpr -f md_centralizada.xtc -r 'group "Protein"' -t 'group "Protein"' \
-          -num analise/hbonds_intra.xvg -o analise/hbonds_intra.ndx
-gmx hbond -s md.tpr -f md_centralizada.xtc -r 'group "Protein"' -t 'group "Water"' \
-          -num analise/hbonds_prot_agua.xvg -o analise/hbonds_prot_agua.ndx
+esperar_analises
 
 if [ "$COM_LIGANTE" = "1" ]; then
-    # Nota: o grupo gerado automaticamente pelo GROMACS usa o RESNAME original
-    # do ligante (ex. JZ4), e nao o nome do moleculetype do acpype (LIG).
-    # As analises abaixo sao "best effort": uma falha pontual (ex. gmx hbond
-    # nao reconhecer doadores/aceptores num ligante GAFF) nao deve derrubar
-    # um pipeline que ja produziu a trajetoria de producao com sucesso.
-
-    # RMSD do ligante (ajuste pelo backbone da proteina) - estabilidade da pose
-    printf 'Backbone\n%s\n' "$LIGAND" | gmx rms -s md.tpr -f md_centralizada.xtc \
-                                                 -o analise/rmsd_ligante.xvg -tu ns \
-        || echo "AVISO: RMSD do ligante falhou; veja pipeline.log." >&2
-
-    # SASA do ligante - quao exposto/enterrado fica no bolso de ligacao
-    gmx sasa -s md.tpr -f md_centralizada.xtc -surface "group \"$LIGAND\"" \
-             -o analise/sasa_ligante.xvg \
-        || echo "AVISO: SASA do ligante falhou; veja pipeline.log." >&2
-
-    # Pontes de hidrogenio proteina-ligante
-    gmx hbond -s md.tpr -f md_centralizada.xtc -r 'group "Protein"' -t "group \"$LIGAND\"" \
-              -num analise/hbonds_prot_ligante.xvg -o analise/hbonds_prot_ligante.ndx \
-        || echo "AVISO: pontes de H proteina-ligante falharam (gmx hbond nao achou doador/aceptor no ligante); veja pipeline.log." >&2
-
     # Estrutura final do complexo (proteina + ligante), para visualizacao
-    printf 'Protein_LIG\nProtein_LIG\n' | gmx trjconv -s md.tpr -f md.gro -n index.ndx \
-                                          -o complexo_final.pdb -pbc mol -center \
+    agrupar_complexo md.gro complexo_final.pdb Protein_LIG \
         || echo "AVISO: geracao de complexo_final.pdb falhou; veja pipeline.log." >&2
 fi
 
@@ -636,12 +777,15 @@ echo "data_fim         = $(date '+%Y-%m-%d %H:%M:%S %Z')" >> parametros_execucao
 # fragmentos via "splitch" usando a conectividade covalente do md.tpr).
 MMPBSA="${MMPBSA:-1}"
 MMPBSA_INTERVAL="${MMPBSA_INTERVAL:-5}"   # usa 1 a cada N quadros da trajetoria
-# PB (Poisson-Boltzmann) e muito mais lento que GB (Generalized Born) - varios
-# segundos por quadro. O padrao (1 a cada 5 quadros) equilibra custo x
-# precisao; aumente p/ 1 se quiser todos os quadros (mais lento) ou reduza
-# para rodar mais rapido em sistemas grandes/producoes longas.
+# O que roda por padrao e o MM-GBSA (Generalized Born). O PB (Poisson-Boltzmann)
+# leva varios segundos POR QUADRO e deixava a etapa final muito mais longa; ele
+# agora e uma analise extra, pedida DEPOIS da simulacao (analises_extra.py,
+# "mmpbsa_pb"). MMPBSA_PB=1 o inclui aqui, como antes (uso avulso do script).
+MMPBSA_PB="${MMPBSA_PB:-0}"
+# O intervalo (1 a cada 5 quadros) equilibra custo x precisao; use 1 para todos
+# os quadros (mais lento) ou aumente para sistemas grandes/producoes longas.
 if [ "$MMPBSA" = "1" ] && [ ! -f mmpbsa/FINAL_RESULTS_MMPBSA.dat ]; then
-    msg "Etapa 9/9 - Energia de ligacao (MM-PBSA/MM-GBSA)"
+    msg "Etapa 9/9 - Energia de ligacao (MM-GBSA)"
     mkdir -p mmpbsa
     OUTDIR_ABS="$(pwd)"
     MMPBSA_NDX=""; MMPBSA_G1=""; MMPBSA_G2=""; MMPBSA_MODO=""
@@ -683,7 +827,11 @@ if [ "$MMPBSA" = "1" ] && [ ! -f mmpbsa/FINAL_RESULTS_MMPBSA.dat ]; then
     fi
 
     if [ -n "$MMPBSA_MODO" ]; then
-        msg "Calculando MM-PBSA/MM-GBSA: $MMPBSA_MODO (grupos $MMPBSA_G1 e $MMPBSA_G2)"
+        msg "Calculando MM-GBSA: $MMPBSA_MODO (grupos $MMPBSA_G1 e $MMPBSA_G2)"
+        # Grupos usados, para as analises extras (MM-PBSA, decomposicao por
+        # residuo) repetirem exatamente o mesmo complexo depois da simulacao.
+        printf '{"modo": "%s", "ndx": "%s", "g1": "%s", "g2": "%s"}\n' \
+            "$MMPBSA_MODO" "$MMPBSA_NDX" "$MMPBSA_G1" "$MMPBSA_G2" > mmpbsa/grupos.json
         cat > mmpbsa/mmpbsa.in <<EOF
 Entrada gmx_MMPBSA gerada automaticamente ($MMPBSA_MODO)
 &general
@@ -697,17 +845,26 @@ temperature=$TEMP,
 igb=5,
 saltcon=$SALT_CONC,
 /
-&pb
-istrng=$SALT_CONC,
-/
 EOF
+        if [ "$MMPBSA_PB" = "1" ]; then
+            printf '&pb\nistrng=%s,\n/\n' "$SALT_CONC" >> mmpbsa/mmpbsa.in
+        fi
+        # O AmberTools nao tem GPU para MM-GBSA: o que da para fazer e usar todos os nucleos
+        # (MPI, ja instalado em /opt/conda). MMPBSA_NP=1 volta ao modo serial.
+        MMPBSA_NP="${MMPBSA_NP:-$(nproc 2>/dev/null || echo 1)}"
+        MMPBSA_RUN=()
+        if [ "$MMPBSA_NP" -gt 1 ] 2>/dev/null && [ -x /opt/conda/bin/mpirun ]; then
+            export OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
+            MMPBSA_RUN=(/opt/conda/bin/mpirun --oversubscribe -np "$MMPBSA_NP")
+            msg "MM-GBSA em paralelo: $MMPBSA_NP processos"
+        fi
         (
             cd mmpbsa
-            PATH="/opt/conda/bin:$PATH" gmx_MMPBSA -O -i mmpbsa.in \
+            PATH="/opt/conda/bin:$PATH" "${MMPBSA_RUN[@]}" gmx_MMPBSA -O -i mmpbsa.in \
                 -cs "$OUTDIR_ABS/md.tpr" -ci "$MMPBSA_NDX" -cg "$MMPBSA_G1" "$MMPBSA_G2" \
                 -ct "$OUTDIR_ABS/md_centralizada.xtc" -cp "$OUTDIR_ABS/topol.top" \
                 -o FINAL_RESULTS_MMPBSA.dat -eo FINAL_RESULTS_MMPBSA.csv -nogui
-        ) || echo "AVISO: MM-PBSA/MM-GBSA falhou (sistemas muito grandes/instaveis podem nao convergir no PB); veja mmpbsa/gmx_MMPBSA.log para detalhes." >&2
+        ) || echo "AVISO: MM-GBSA falhou (sistema muito grande ou instavel pode nao convergir); veja mmpbsa/gmx_MMPBSA.log para detalhes." >&2
     fi
 fi
 
@@ -721,9 +878,43 @@ msg "Analise automatizada - gerando graficos e relatorio"
 # numpy/matplotlib do sistema (apt) arrisca incompatibilidade binaria.
 PATH="/opt/conda/bin:$PATH" python3 /usr/local/bin/analise_md.py "$(pwd)" "$LIGAND"
 
+# ----------------------- Arquivamento da trajetoria (3.80.0) -----------------
+# So depois de TODAS as analises automaticas e do MM-GBSA: elas usam a
+# trajetoria completa de 10 ps. Aqui o volume final e reduzido (ver ARMAZENAMENTO).
+if [ "$ARMAZENAMENTO" = "enxuto" ] && [ -f md_centralizada.xtc ]; then
+    msg "Arquivamento enxuto: proteina+ligante em 10 ps e sistema completo em 100 ps"
+    if [ "$COM_LIGANTE" = "1" ]; then
+        GRUPO_ARQ="Protein_LIG"; NDX_ARQ=(-n index.ndx)
+    else
+        GRUPO_ARQ="Protein";     NDX_ARQ=()
+    fi
+    # 1) proteina (+ligante) em todos os quadros, sem agua nem ions
+    printf '%s\n' "$GRUPO_ARQ" | gmx trjconv -s md.tpr -f md_centralizada.xtc "${NDX_ARQ[@]}" \
+                                             -o md_proteina.xtc \
+        || erro "nao foi possivel gerar md_proteina.xtc (arquivamento)."
+    # 2) referencia de topologia (PDB do 1o quadro, com as cadeias A/B preservadas) para
+    #    abrir o md_proteina.xtc. Um md_proteina.tpr via convert-tpr perdia os segmentos.
+    printf '%s\n' "$GRUPO_ARQ" | gmx trjconv -s md.tpr -f md_centralizada.xtc "${NDX_ARQ[@]}" -e 0 \
+                                             -o md_proteina_ref.pdb >/dev/null 2>&1 \
+        || erro "nao foi possivel gerar md_proteina_ref.pdb (arquivamento)."
+    # 3) sistema completo a cada 100 ps (com agua), para analises de agua e energia
+    echo "System" | gmx trjconv -s md.tpr -f md_centralizada.xtc -dt 100 -o md_agua_100ps.xtc \
+        || erro "nao foi possivel gerar md_agua_100ps.xtc (arquivamento)."
+    # 4) so apaga depois que os tres arquivos novos existem
+    if [ -s md_proteina.xtc ] && [ -s md_proteina_ref.pdb ] && [ -s md_agua_100ps.xtc ]; then
+        rm -f md.xtc md_centralizada.xtc
+        echo "ARMAZENAMENTO = enxuto (md.xtc e md_centralizada.xtc removidos)" >> parametros_execucao.txt
+    fi
+else
+    echo "ARMAZENAMENTO = completo" >> parametros_execucao.txt
+fi
+
 msg "Concluido. Resultados em: $(pwd)"
 cat <<EOF
-  md.xtc / md_centralizada.xtc   trajetoria de producao (bruta / corrigida para PBC)
+  md_centralizada.xtc            trajetoria completa corrigida para PBC (modo completo)
+  md_proteina.xtc + md_proteina_ref.pdb  proteina+ligante a cada 10 ps (modo enxuto)
+  md_agua_100ps.xtc              sistema completo a cada 100 ps (modo enxuto)
+  md.xtc                         trajetoria bruta (modo completo)
   md.tpr, md.gro, md.edr, md.log arquivos da producao
   proteina_final.pdb             ultima conformacao da proteina
   trajetoria_visual.pdb          trajetoria reduzida (sem agua) p/ visualizacao 3D animada no painel
@@ -747,8 +938,8 @@ EOF
 fi
 if [ -f mmpbsa/FINAL_RESULTS_MMPBSA.dat ]; then
 cat <<EOF
-  --- energia de ligacao (MM-PBSA/MM-GBSA) ---
-  mmpbsa/FINAL_RESULTS_MMPBSA.dat  relatorio completo (dG por termo, GB e PB)
+  --- energia de ligacao (MM-GBSA; o PB e uma analise extra) ---
+  mmpbsa/FINAL_RESULTS_MMPBSA.dat  relatorio completo (dG por termo)
   mmpbsa/FINAL_RESULTS_MMPBSA.csv  mesmo resultado em CSV
 EOF
 fi

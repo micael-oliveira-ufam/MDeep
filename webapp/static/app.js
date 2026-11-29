@@ -81,6 +81,7 @@ let fonteInspecao = null;  // {file} ou {code} usado na inspecao
 const raf2 = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
 
 function badgeClasse(rep) {
+  if (rep.cancelada) return "pausado";   // 3.76.0: replica cancelada (sem cor propria neste painel)
   if (rep.done) return "concluido";
   if (rep.running) return "rodando";
   if (rep.paused) return "pausado";
@@ -88,6 +89,7 @@ function badgeClasse(rep) {
 }
 function badgeTexto(rep) {
   if (rep.done) return t("badge.done");
+  if (rep.cancelada) return t("badge.cancelled");
   if (rep.running) return t("badge.running");
   if (rep.paused) return t("badge.paused");
   return t("badge.queued");
@@ -137,11 +139,22 @@ async function inspecionar() {
     const resp = await fetch("/api/inspect", { method: "POST", body: fd });
     const data = await resp.json();
     if (!resp.ok) { msg.textContent = data.error || t("err.inspectNetwork"); return; }
+    // O servidor baixa o PDB do RCSB (código) ou junta o ligante enviado à parte
+    // e devolve o texto em `pdb`: o visualizador abre esse texto, sem o navegador
+    // ir ao RCSB por conta própria (rcsb://, que falha onde o RCSB é bloqueado).
+    // Com um arquivo só, a tela já o tem.
+    const texto = data.pdb;
+    delete data.pdb;
     inspecao = data;
-    fonteInspecao = file ? { file } : { code: code.toUpperCase() };
+    if (texto) {
+      fonteInspecao = { code: code.toUpperCase(), arquivo: new Blob([texto], { type: "chemical/x-pdb" }), temTexto: true };
+    } else {
+      fonteInspecao = { file };
+    }
     renderInspecao(data);
     msg.textContent = t("inspect.done", { n: data.cadeias.length });
     await desenharInicial();
+    atualizarQuimicaInspecao();
   } catch (e) {
     msg.textContent = t("err.inspectNetwork");
   }
@@ -181,7 +194,9 @@ function atualizarChainsHidden() {
   $("#chains_hidden").value = (todas.length === 0 || marcadas.length === todas.length) ? "" : marcadas.join(",");
 }
 
-$("#ligand").addEventListener("change", () => { if (inspecao) desenharInicial(); });
+$("#ligand").addEventListener("change", () => { if (inspecao) { desenharInicial(); atualizarQuimicaInspecao(); } });
+const campoCarga = document.querySelector("input[name=ligand_charge]");
+if (campoCarga) campoCarga.addEventListener("change", () => { if (inspecao) atualizarQuimicaInspecao(); });
 
 // Pre-visualizacao da estrutura de partida, ainda no formulario: mostra a
 // proteina em cartoon e o ligante escolhido em bola-e-bastao.
@@ -194,7 +209,8 @@ async function desenharInicial() {
   try {
     const stage = new NGL.Stage("viewer-start", { backgroundColor: COR_FUNDO });
     palcoInicial = stage;
-    const fonte = fonteInspecao.file ? fonteInspecao.file : `rcsb://${fonteInspecao.code}`;
+    const fonte = fonteInspecao.file ? fonteInspecao.file
+      : (fonteInspecao.temTexto ? fonteInspecao.arquivo : `rcsb://${fonteInspecao.code}`);
     const comp = await stage.loadFile(fonte, { ext: "pdb" });
     comp.addRepresentation("cartoon", { color: "chainindex" });
     const lig = ligandeAtual();
@@ -314,7 +330,7 @@ function renderJobs(jobs) {
 
 function botoesReplica(jobId, n, rep, nuncaComecou) {
   if (rep.running) return `<button class="btn small warn" id="pausar-${jobId}-${n}">${t("btn.pause")}</button>`;
-  if (rep.done) return "";
+  if (rep.done || rep.cancelada) return "";   // cancelada e definitiva: nao ha o que retomar
   return `<button class="btn small ok" id="retomar-${jobId}-${n}">${nuncaComecou ? t("btn.startNow") : t("btn.resume")}</button>`;
 }
 
@@ -359,6 +375,7 @@ async function abrirResultados(jobId) {
   resultadosAbertos = jobId;
   $("#resultados-painel").classList.remove("hidden");
   $("#resultado-titulo").textContent = jobsCache[jobId]?.protein_label || jobId;
+  carregarQuimicaResultado(jobId);
   $("#resultados-painel").scrollIntoView({ behavior: "smooth", block: "start" });
   await renderAbas(jobId);
 }
@@ -493,10 +510,18 @@ async function renderReplica(jobId, n) {
       <h3>${t("report.title")} ${imgs.mmpbsa_text ? t("report.withMmpbsa") : ""}</h3>
       <div class="links-row">${links.join("")}</div>
       <div class="relatorio">${report.html}</div>
+    </section>
+    <section class="result-block">
+      <h3>${t("extras.title")}</h3>
+      <div id="extras-area"></div>
     </section>`;
 
   $$(".imagens-grid img", conteudo).forEach(img => {
     img.onclick = () => abrirLightbox(img.dataset.full);
+  });
+  extrasMontar({
+    caixa: $("#extras-area"), api: `/api/jobs/${jobId}/replicas/${n}`, arq: base,
+    tr: t, lang: idiomaAtual, lightbox: abrirLightbox,
   });
 
   if (imgs.trajetoria) {
@@ -630,6 +655,22 @@ function configurarTrajetoria(stage, comp, tempos, dtPs, mdNs) {
   }
 }
 
+/* Resolucao do video. O canvas do NGL tem o tamanho da caixa na tela (420 px de
+   altura), e o video saia nesse tamanho. Durante a gravacao o desenho passa a ter
+   pelo menos 1920 px de largura (no maximo 3840), com o mesmo enquadramento:
+   so o pixelRatio do renderer muda, o layout da pagina nao. Ao terminar, o
+   handleResize do NGL volta o canvas ao tamanho da tela. */
+function mdpAumentarResolucao(stage) {
+  const v = stage.viewer, larguraCss = v.width || 1;
+  const dpr = window.devicePixelRatio || 1;
+  const k = Math.min(Math.max(dpr, 1920 / larguraCss), 3840 / larguraCss);
+  v.renderer.setPixelRatio(k);
+  v.requestRender();
+}
+function mdpRestaurarResolucao(stage) {
+  try { stage.handleResize(); } catch (e) { /* stage ja destruido */ }
+}
+
 function gravarVideo(stage, traj, player, botao, msgEl, formato, botoes) {
   const canvas = stage.viewer.renderer.domElement;
   if (typeof MediaRecorder === "undefined" || !canvas.captureStream) {
@@ -642,11 +683,13 @@ function gravarVideo(stage, traj, player, botao, msgEl, formato, botoes) {
   const mime = candidatos.find(x => MediaRecorder.isTypeSupported(x));
   if (!mime) { msgEl.textContent = t("video.noMp4"); return; }
 
+  mdpAumentarResolucao(stage);
   const stream = canvas.captureStream(25);
-  const gravador = new MediaRecorder(stream, { mimeType: mime });
+  const gravador = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 12000000 });
   const pedacos = [];
   gravador.ondataavailable = (ev) => { if (ev.data && ev.data.size) pedacos.push(ev.data); };
   gravador.onstop = () => {
+    mdpRestaurarResolucao(stage);
     const blob = new Blob(pedacos, { type: mime.split(";")[0] });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -680,6 +723,169 @@ function gravarVideo(stage, traj, player, botao, msgEl, formato, botoes) {
   traj.setFrame(0);
   gravador.start();
   player.play();
+}
+
+/* ---------------- Análises adicionais (escolhidas ao final) ----------------
+   Roda sob demanda, na trajetória pronta. A simulação em si só calcula as
+   análises essenciais e o MM-GBSA; o resto sai daqui, marcado pelo usuário. */
+const EXTRAS_SONDAGEM_MS = 3000;
+const EXTRAS_REL_VAZIA = "—";
+
+function extrasEsc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+/* o = { caixa, api (…/replicas/N), arq (…/replicas/N/file/), tr(chave,vars), lang, lightbox(src), ativo() } */
+async function extrasMontar(o) {
+  const caixa = o.caixa;
+  if (!caixa) return;
+  let dados = null, timer = null, marcadas = new Set(), enviando = false, erro = "";
+  const lang = o.lang === "pt" ? "pt" : "en";
+  const L = (obj) => (obj && (obj[lang] || obj.en)) || "";
+  const parar = () => { if (timer) { clearTimeout(timer); timer = null; } };
+  const vivo = () => (o.ativo ? o.ativo() : true) && document.body.contains(caixa);
+
+  async function buscar() {
+    try {
+      const r = await fetch(`${o.api}/extras`);
+      const j = await r.json();
+      if (!r.ok) { erro = j.error || `HTTP ${r.status}`; dados = null; }
+      else { dados = j; erro = ""; }
+    } catch (e) { erro = String(e.message || e); dados = null; }
+  }
+
+  function estadoDe(id) { return dados?.estado?.analises?.[id] || null; }
+
+  function rotuloEstado(est) {
+    return o.tr("extras.st." + est);
+  }
+
+  function desenhar() {
+    if (!vivo()) { parar(); return; }
+    if (erro && !dados) { caixa.innerHTML = `<p class="vazio extras-erro">${extrasEsc(erro)}</p>`; return; }
+    if (!dados) { caixa.innerHTML = `<p class="vazio">${extrasEsc(o.tr("extras.loading"))}</p>`; return; }
+    if (!dados.pronta) { caixa.innerHTML = `<p class="vazio">${extrasEsc(o.tr("extras.notDone"))}</p>`; return; }
+    const cat = dados.catalogo || { grupos: {}, analises: [] };
+    const rodando = !!dados.rodando;
+    const porGrupo = {};
+    cat.analises.forEach((a) => { (porGrupo[a.grupo] = porGrupo[a.grupo] || []).push(a); });
+    const gruposOrdem = Object.keys(cat.grupos).filter((g) => porGrupo[g]);
+    const custo = (c) => `<span class="extras-custo extras-c-${extrasEsc(c)}">${extrasEsc(o.tr("extras.cost." + c))}</span>`;
+    let html = `<p class="hint">${extrasEsc(o.tr("extras.intro"))}</p>`;
+    html += `<div class="extras-barra">
+      <button type="button" class="btn small ghost" data-ex="todas" ${rodando ? "disabled" : ""}>${extrasEsc(o.tr("extras.selAll"))}</button>
+      <button type="button" class="btn small ghost" data-ex="nenhuma" ${rodando ? "disabled" : ""}>${extrasEsc(o.tr("extras.selNone"))}</button>
+      <span class="hint" id="extras-contagem"></span></div>`;
+    gruposOrdem.forEach((g) => {
+      html += `<fieldset class="extras-grupo"><legend>${extrasEsc(L(cat.grupos[g]))}</legend>`;
+      porGrupo[g].forEach((a) => {
+        const st = estadoDe(a.id);
+        const bloqueada = !a.aplicavel;
+        const marcada = marcadas.has(a.id) && !bloqueada;
+        const selo = st ? `<span class="extras-selo extras-s-${extrasEsc(st.estado)}">${extrasEsc(rotuloEstado(st.estado))}</span>` : "";
+        html += `<label class="extras-item ${bloqueada ? "extras-off" : ""}">
+          <input type="checkbox" data-id="${extrasEsc(a.id)}" ${marcada ? "checked" : ""} ${bloqueada || rodando ? "disabled" : ""}>
+          <span class="extras-txt"><span class="extras-linha"><b>${extrasEsc(L(a.titulo))}</b> ${custo(a.custo)}
+            ${a.experimental ? `<span class="extras-exp">${extrasEsc(o.tr("extras.experimental"))}</span>` : ""} ${selo}</span>
+            <small>${extrasEsc(L(a.descricao))}</small>
+            ${bloqueada ? `<small class="extras-motivo">${extrasEsc(a.motivo)}</small>` : ""}</span></label>`;
+      });
+      html += `</fieldset>`;
+    });
+    html += `<div class="extras-acoes">
+      <label class="extras-quadros">${extrasEsc(o.tr("extras.frames"))}
+        <input type="number" id="extras-quadros" min="50" max="2000" step="50" value="${extrasEsc(String(o.maxQuadros || 400))}" ${rodando ? "disabled" : ""}></label>
+      <button type="button" id="extras-rodar" class="btn small primary" ${rodando || enviando ? "disabled" : ""}>${extrasEsc(o.tr(rodando ? "extras.running" : "extras.run"))}</button>
+      ${rodando ? `<button type="button" id="extras-cancelar" class="btn small ghost">${extrasEsc(o.tr("extras.cancel"))}</button>` : ""}
+      ${dados.relatorio_pdf ? `<a class="btn small ok" href="${o.arq}relatorio_extras.pdf" target="_blank" rel="noopener">${extrasEsc(o.tr("extras.pdf"))}</a>` : ""}
+      ${dados.relatorio_md ? `<a class="btn small ghost" href="${o.arq}relatorio_extras.md" target="_blank" rel="noopener">${extrasEsc(o.tr("extras.md"))}</a>` : ""}
+    </div>${erro ? `<p class="extras-erro">${extrasEsc(erro)}</p>` : ""}`;
+    // resultados das análises já feitas
+    const feitas = cat.analises.filter((a) => estadoDe(a.id));
+    if (feitas.length) {
+      html += `<div class="extras-resultados">`;
+      feitas.forEach((a) => {
+        const st = estadoDe(a.id);
+        const figs = (st.arquivos || []).filter((f) => /\.(png|jpe?g)$/i.test(f));
+        const outros = (st.arquivos || []).filter((f) => !/\.(png|jpe?g)$/i.test(f));
+        html += `<details class="extras-res" ${st.estado === "ok" ? "open" : ""}>
+          <summary><b>${extrasEsc(L(a.titulo))}</b> <span class="extras-selo extras-s-${extrasEsc(st.estado)}">${extrasEsc(rotuloEstado(st.estado))}</span>
+            ${st.segundos ? `<small>${extrasEsc(String(Math.round(st.segundos)))} s</small>` : ""}</summary>
+          ${st.mensagem ? `<p class="hint">${extrasEsc(st.mensagem)}</p>` : ""}
+          ${(st.resumo || []).length ? `<table class="extras-tab">${st.resumo.map((p) =>
+            `<tr><th>${extrasEsc(p[0])}</th><td>${extrasEsc(p[1])}</td></tr>`).join("")}</table>` : ""}
+          ${st.nota ? `<p class="hint">${extrasEsc(st.nota)}</p>` : ""}
+          ${figs.length ? `<div class="imagens-grid">${figs.map((f) =>
+            `<img src="${o.arq}${encodeURIComponent(f)}" data-full="${o.arq}${encodeURIComponent(f)}" alt="${extrasEsc(f)}" title="${extrasEsc(f)}">`).join("")}</div>` : ""}
+          ${outros.length ? `<p class="extras-arqs">${outros.map((f) =>
+            `<a href="${o.arq}${encodeURIComponent(f)}" target="_blank" rel="noopener">${extrasEsc(f)}</a>`).join(" · ")}</p>` : ""}
+        </details>`;
+      });
+      html += `</div>`;
+    }
+    caixa.innerHTML = html;
+    ligar();
+  }
+
+  function atualizarContagem() {
+    const el = caixa.querySelector("#extras-contagem");
+    if (el) el.textContent = o.tr("extras.count", { n: marcadas.size });
+    const b = caixa.querySelector("#extras-rodar");
+    if (b && !dados?.rodando) b.disabled = enviando || marcadas.size === 0;
+  }
+
+  function ligar() {
+    caixa.querySelectorAll('input[type="checkbox"][data-id]').forEach((c) => {
+      c.onchange = () => { if (c.checked) marcadas.add(c.dataset.id); else marcadas.delete(c.dataset.id); atualizarContagem(); };
+    });
+    caixa.querySelectorAll("[data-ex]").forEach((b) => {
+      b.onclick = () => {
+        marcadas = new Set();
+        if (b.dataset.ex === "todas") (dados.catalogo.analises || []).forEach((a) => { if (a.aplicavel) marcadas.add(a.id); });
+        desenhar();
+      };
+    });
+    caixa.querySelectorAll(".extras-res img").forEach((img) => { img.onclick = () => o.lightbox(img.dataset.full); });
+    const rodar = caixa.querySelector("#extras-rodar");
+    if (rodar) rodar.onclick = async () => {
+      if (!marcadas.size) return;
+      enviando = true; erro = ""; rodar.disabled = true;
+      const q = parseInt(caixa.querySelector("#extras-quadros")?.value, 10);
+      o.maxQuadros = Number.isFinite(q) ? q : 400;
+      try {
+        const r = await fetch(`${o.api}/extras`, { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ analises: [...marcadas], max_quadros: o.maxQuadros, lang }) });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) erro = j.error || `HTTP ${r.status}`;
+      } catch (e) { erro = String(e.message || e); }
+      enviando = false;
+      await ciclo();
+    };
+    const canc = caixa.querySelector("#extras-cancelar");
+    if (canc) canc.onclick = async () => {
+      canc.disabled = true;
+      try { await fetch(`${o.api}/extras/cancel`, { method: "POST" }); } catch (e) { /* a sondagem mostra o estado real */ }
+      await ciclo();
+    };
+    atualizarContagem();
+  }
+
+  async function ciclo() {
+    parar();
+    const aberto = [...caixa.querySelectorAll("details.extras-res[open]")].map((d) => d.querySelector("summary b")?.textContent);
+    await buscar();
+    if (!vivo()) return;
+    desenhar();
+    caixa.querySelectorAll("details.extras-res").forEach((d) => {          // preserva o que o usuário abriu/fechou
+      const nome = d.querySelector("summary b")?.textContent;
+      if (aberto.length) d.open = aberto.includes(nome);
+    });
+    if (dados?.rodando) timer = setTimeout(ciclo, EXTRAS_SONDAGEM_MS);
+  }
+
+  desenhar();
+  await ciclo();
 }
 
 function abrirLightbox(src) {
@@ -787,3 +993,50 @@ fetch("/api/info").then(r => r.json()).then(atualizarInfoApp).catch(() => {});
 // ----------------------------- Loop de atualizacao --------------------------------
 fetchJobs();
 setInterval(fetchJobs, 4000);
+
+// ----------------------------- Estrutura química 2D ------------------------
+// Desenho 2D do ligante, para conferir se é a molécula pretendida. Vem do servidor
+// (RDKit). Se não sair, a tela segue sem ele.
+function mostrarQuimica(el, j) {
+  el.innerHTML = `
+    <h4>${t("chem.title")}</h4>
+    <div class="chem2d-svg">${j.svg}</div>
+    <p class="chem2d-info"><b>${t("chem.smiles")}:</b> <code>${extrasEsc(j.smiles)}</code><br>
+      <b>${t("chem.formula")}:</b> ${extrasEsc(j.formula)} · <b>${t("chem.atoms")}:</b> ${j.atomos}
+      · <b>${t("chem.charge")}:</b> ${j.carga}</p>
+    ${j.aviso ? `<p class="hint">${extrasEsc(j.aviso)}</p>` : ""}
+    <p class="hint">${t("chem.check")}</p>`;
+  el.classList.remove("hidden");
+}
+
+async function atualizarQuimicaInspecao() {
+  const el = $("#chem-inspecao");
+  const cod = ligandeAtual();
+  const fonte = fonteInspecao && (fonteInspecao.file || fonteInspecao.arquivo);
+  if (!inspecao || !fonte || !cod) { el.classList.add("hidden"); el.innerHTML = ""; return; }
+  const fd = new FormData();
+  fd.append("pdb_file", fonte, "complexo.pdb");
+  fd.append("ligand", cod);
+  fd.append("ligand_charge", $("input[name=ligand_charge]").value || "0");
+  el.classList.remove("hidden");
+  el.innerHTML = `<p class="vazio">${t("chem.loading")}</p>`;
+  try {
+    const resp = await fetch("/api/ligante-2d", { method: "POST", body: fd });
+    const j = await resp.json();
+    if (!resp.ok) { el.innerHTML = `<p class="vazio">${t("chem.err")}: ${extrasEsc(j.error)}</p>`; return; }
+    mostrarQuimica(el, j);
+  } catch (e) {
+    el.innerHTML = `<p class="vazio">${t("chem.err")}</p>`;
+  }
+}
+
+async function carregarQuimicaResultado(jobId) {
+  const el = $("#chem-resultado");
+  el.classList.add("hidden");
+  el.innerHTML = "";
+  try {
+    const resp = await fetch(`/api/jobs/${jobId}/ligante-2d`);
+    if (!resp.ok) return;          // sem ligante, ou job criado antes desta versão
+    mostrarQuimica(el, await resp.json());
+  } catch (e) { /* sem desenho: a tela segue */ }
+}

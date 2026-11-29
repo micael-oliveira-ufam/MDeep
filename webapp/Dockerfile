@@ -20,7 +20,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY server.py versao.json ./
+COPY server.py gro.py ligante.py versao.json ./
 COPY static ./static
 
 EXPOSE 8787

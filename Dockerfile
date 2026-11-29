@@ -67,7 +67,7 @@ RUN apt-get update \
 RUN curl -Ls https://micro.mamba.pm/api/micromamba/linux-64/latest \
         | tar -xj -C /usr/local/bin/ --strip-components=1 bin/micromamba \
  && micromamba create -y -p /opt/conda -c conda-forge ambertools openbabel openmpi mpi4py openmm pdbfixer propka \
-        mdanalysis matplotlib numpy python=3.11 \
+        mdanalysis scipy matplotlib numpy python=3.11 \
  && /opt/conda/bin/pip install --no-cache-dir acpype gmx_MMPBSA \
  && micromamba clean -a -y \
  && rm -rf /opt/conda/pkgs
@@ -83,10 +83,11 @@ ENV PATH="/usr/local/gromacs/bin:${PATH}" \
 
 COPY run_md.sh /usr/local/bin/run_md.sh
 COPY analise_md.py /usr/local/bin/analise_md.py
+COPY analises_extra.py /usr/local/bin/analises_extra.py
 COPY combinar_gro.py /usr/local/bin/combinar_gro.py
 COPY reparar_pdb.py /usr/local/bin/reparar_pdb.py
-RUN chmod 755 /usr/local/bin/run_md.sh /usr/local/bin/analise_md.py /usr/local/bin/combinar_gro.py \
-              /usr/local/bin/reparar_pdb.py
+RUN chmod 755 /usr/local/bin/run_md.sh /usr/local/bin/analise_md.py /usr/local/bin/analises_extra.py \
+              /usr/local/bin/combinar_gro.py /usr/local/bin/reparar_pdb.py
 
 # O diretorio do host que contem o .pdb e montado aqui
 WORKDIR /work
